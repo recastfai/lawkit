@@ -82,7 +82,8 @@ def _oc_from_config(d):
             s = servers.get(name)
             env = s.get("env") if isinstance(s, dict) else None
             oc = env.get("LAW_OC") if isinstance(env, dict) else None
-            if isinstance(oc, str) and oc and not oc.startswith("${"):
+            oc = oc.strip() if isinstance(oc, str) else ""
+            if oc and not oc.startswith("$"):  # '${…}'·'$VAR' 자리표시는 값이 아니다
                 return oc, name
     return None, None
 
@@ -91,8 +92,8 @@ def _oc_source():
     """(인증키, 찾은 곳). 환경변수 LAW_OC → ~/.claude.json → 데스크톱 앱 설정 순서(설정 안에서는 _oc_from_config 순서).
     설치 때 키를 옮겨 적지 않게 하려는 것이다(옮기면 대화 기록·셸 기록에 키가 남는다). 찾으면 프로세스 안에서 기억한다.
     lawkit 항목도 보는 것은, 키를 lawkit 등록에만 넣은 사용자의 터미널 --check-key·--selftest가 키를 못 찾지 않게 하려는 것이다."""
-    oc = os.environ.get("LAW_OC")
-    if oc:
+    oc = (os.environ.get("LAW_OC") or "").strip()
+    if oc and not oc.startswith("$"):
         return oc, "환경변수 LAW_OC"
     if "oc" in _OC_MEMO:
         return _OC_MEMO["oc"], _OC_MEMO["src"]
@@ -102,7 +103,7 @@ def _oc_source():
         if p is None:
             continue
         try:
-            with open(p, encoding="utf-8") as f:
+            with open(p, encoding="utf-8-sig") as f:  # 메모장 등이 붙인 BOM도 읽는다
                 oc, name = _oc_from_config(json.load(f))
         except Exception:
             continue
@@ -299,7 +300,11 @@ def _scrub_oc(raw):
             try:
                 json.loads(new)
             except ValueError:
-                new = out
+                try:
+                    json.loads(out)
+                    new = out  # 원래 JSON이었는데 깨졌으면 취소
+                except ValueError:
+                    pass  # 원래도 JSON이 아니면 가린 쪽을 쓴다
         out = new
     return out
 
@@ -2157,7 +2162,7 @@ def _nts_section(text, heads, stops, n):
 _PACK_MARK = "<!-- lawkit nts_pack -->"
 _WIN_DEVICE = re.compile(r"(?i)^(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3]|conin\$|conout\$)(\..*)?$")
 _SHORT_NAME = re.compile(r"[A-Za-z0-9_$!#%&'()@^{}~-]{1,7}~[0-9]{1,7}(?:\.[A-Za-z0-9_$!#%&'()@^{}~-]{0,3})?")  # Windows 8.3 짧은 이름 꼴
-_AGENT_FILES = {"claude.md", "claude.local.md", "agents.md", "gemini.md"}  # 에이전트가 자동으로 읽는 지시 파일
+_AGENT_FILES = {"claude.md", "claude.local.md", "agents.md", "agents.override.md", "gemini.md"}  # 에이전트가 자동으로 읽는 지시 파일(Codex는 AGENTS.override.md를 먼저 읽는다)
 
 
 def _pack_path_bad(p):
@@ -2222,7 +2227,7 @@ def _unit_pack_out():
         (root / "2024~2025").mkdir()
         (root / "1~3월").mkdir()
         bad = [str(root / "a.txt"), "\\\\host\\share\\a.md", "//host/share/a.md", "\\/host/share/a.md", "/\\host\\share\\a.md",
-               str(root / ".claude" / "a.md"), str(root / "sub" / ".." / "a.md"), str(root / "CLAUDE~1" / "a.md"), str(root / "x.txt:y.md"), str(root / "nul .md"), str(root / "COM1 .x.md"), str(root / "COM\u00b9.md"), str(root / "2024~2~1" / "a.md"), str(root / "CLAUDE.md"), str(root / "sub" / "AGENTS.md"),
+               str(root / ".claude" / "a.md"), str(root / "sub" / ".." / "a.md"), str(root / "CLAUDE~1" / "a.md"), str(root / "x.txt:y.md"), str(root / "nul .md"), str(root / "COM1 .x.md"), str(root / "COM\u00b9.md"), str(root / "2024~2~1" / "a.md"), str(root / "CLAUDE.md"), str(root / "sub" / "AGENTS.md"), str(root / "sub" / "AGENTS.override.md"),
                str(root / "none" / "a.md"), str(root / "mine.md"), "/dev/stdout.md", str(root / "NUL.md"), "file://x/a.md"]
         try:  # 링크 폴더로 숨김 폴더·장치에 닿는 경우(링크를 못 만드는 환경이면 건너뜀)
             os.symlink(root / ".hid", root / "lnk", target_is_directory=True)
@@ -2349,7 +2354,7 @@ def handle_rpc(line):
     if method == "initialize":
         want = str(params.get("protocolVersion", ""))
         ver = want if want in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0]
-        return dict(jsonrpc="2.0", id=mid, result=dict(protocolVersion=ver, capabilities=dict(tools={}), serverInfo=dict(name="lawkit", version="0.3.1")))
+        return dict(jsonrpc="2.0", id=mid, result=dict(protocolVersion=ver, capabilities=dict(tools={}), serverInfo=dict(name="lawkit", version="0.3.2")))
     if mid is None or (isinstance(method, str) and method.startswith("notifications/")):
         return None
     if method == "tools/list":
@@ -2392,8 +2397,50 @@ def _selftest_dir():
 
 
 
+def _cache_key_free():
+    """캐시 전체에 인증키가 없는지. 가리개(_scrub_oc) 하나로만 보면 가리개가 못 바꾸는 꼴을 놓치므로 세 가지로 본다
+    (2026-12-05 3차 독립 리뷰 S2): 가리개가 더 바꿀 것 0, 아는 키 글자 그대로 0, 값을 가리지 않은 OC= 꼴 0."""
+    con = _db()
+    rows = [v for (v,) in con.execute("SELECT v FROM c WHERE instr(v, 'OC') > 0 OR instr(v, 'oc') > 0 OR instr(v, 'Oc') > 0 OR instr(v, 'oC') > 0")]
+    if any(_scrub_oc(v) != v for v in rows):
+        return False
+    k = _known_oc()
+    if k and con.execute("SELECT 1 FROM c WHERE instr(v, ?) > 0 LIMIT 1", (k,)).fetchone():
+        return False
+    raw = re.compile(r"(?i)(?<![a-z0-9])oc(?:=|%3d|%253d|\\u003d)(?!\*\*\*)")
+    return not any(raw.search(v) for v in rows)
+
+
+def _unit_v032():
+    """0.3.2: AGENTS.override.md 거부, 설정의 공백·$VAR 값은 키 아님, JSON 아닌 행은 키 글자를 가림, 캐시 검사 세 갈래."""
+    a = _pack_path_bad(pathlib.Path("/x/sub/AGENTS.override.md")) is not None and _pack_path_bad(pathlib.Path("/x/sub/agents.OVERRIDE.md")) is not None
+    b = (_oc_from_config({"mcpServers": {"korean-law": {"env": {"LAW_OC": "   "}}, "lawkit": {"env": {"LAW_OC": "$LAW_OC"}}}}) == (None, None)
+         and _oc_from_config({"mcpServers": {"lawkit": {"env": {"LAW_OC": " FAKEKEY_X1 "}}}}) == ("FAKEKEY_X1", "lawkit"))
+    old = os.environ.get("LAW_OC")
+    g = globals()
+    old_db = g["_db"]
+    try:
+        os.environ["LAW_OC"] = "abcd1234"
+        c = _scrub_oc('{"a":"abcd1234","b":') == '{"a":"***","b":' and _scrub_oc('{"a":"abcd1234"}') == '{"a":"***"}'
+        d = True
+        for rows, want in ((['{"u":"x?OC=***&y"}'], True), (['{"u":"x\\nabcd1234"}'], False), (['{"u":"y?oc=ZZ9&z"}'], False), (['{"doc=1":"TOC=2"}'], True)):
+            con = sqlite3.connect(":memory:")
+            con.execute("CREATE TABLE c (k TEXT PRIMARY KEY, t REAL, v TEXT)")
+            con.executemany("INSERT INTO c VALUES (?, 0, ?)", [(str(n), v) for n, v in enumerate(rows)])
+            g["_db"] = lambda con=con: con
+            d &= _cache_key_free() is want
+        return a and b and c and d
+    finally:
+        g["_db"] = old_db
+        if old is None:
+            os.environ.pop("LAW_OC", None)
+        else:
+            os.environ["LAW_OC"] = old
+
+
 def _unit_checks():
     checks = [
+        ("0.3.2 보완(AGENTS.override.md·설정 공백 값·JSON 아닌 행·캐시 검사)", _unit_v032),
         ("_jo 정상 경계", lambda: _jo("제1조") == "000100" and _jo("제100조의2") == "010002" and _jo("103의30") == "010330" and _jo("010330") == "010330"),
         ("_jo 비정상 거부", lambda: all(_raises(_jo, s) for s in ["제1조abc", "제1조제2항", "1.5", "제0조", "제12345조"])),
         ("_efyd 검증", lambda: _efyd("2026-01-02") == "20260102" and _raises(_efyd, "0102")),
@@ -2480,7 +2527,7 @@ def _live_checks():
         ("부칙 조 제목 【】: 울산광역시 동구 구세 감면 조례 제2조 2009-12-20 → 2009-12-17 공포 판 건너뜀(부칙 2010-01-01)", lambda: (lambda r: r["mst"] == "675801")(ordin_article("울산광역시 동구 구세 감면 조례", "제2조", "20091220", "2100904"))),
         ("시행일자 99991231 판은 부칙 시행일로: 강남구 구세 감면 조례 2008-06-01 → 2008-05-09 공포 판", lambda: (lambda r: r["mst"] == "1044582" and r["efYd"] == "20080509")(ordin_article("서울특별시 강남구 구세 감면 조례", "제5조", "20080601", "2142464"))),
         ("조문번호 필드가 어긋난 판: 강남구 구세 감면 조례 2008-04-01 제5조 → 본문 머리 '제5조'", lambda: (lambda r: r["mst"] == "1044581" and r["articles"][0]["text"].startswith("제5조(노인복지시설"))(ordin_article("서울특별시 강남구 구세 감면 조례", "제5조", "20080401", "2142464"))),
-        ("캐시 전체에 인증키 없음(0.3.0 전 버전이 쓴 행은 실행할 때 가림)", lambda: not any(_scrub_oc(v) != v for (v,) in _db().execute("SELECT v FROM c WHERE instr(v, 'OC') > 0 OR instr(v, 'oc') > 0 OR instr(v, 'Oc') > 0 OR instr(v, 'oC') > 0 OR instr(v, ?) > 0", (_known_oc() or "\uffff-no-key-\uffff",)))),
+        ("캐시 전체에 인증키 없음(가리개 재적용·아는 키 글자·가리지 않은 OC= 꼴 세 가지로 봄)", _cache_key_free),
     ]
     ok = True
     for label, fn in checks:
