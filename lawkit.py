@@ -17,7 +17,7 @@ korean-law MCP와 함께 쓰는 보완 도구다. 세무 검토에서 자주 막
 - JO 파라미터는 6자리 "조번호4+가지번호2". 제103조의30 → 010330.
 - 조문·검색은 target=eflaw에 연혁에서 선택한 MST·시행일을 함께 보낸다. target=law의 공포판 본문과 구분한다. 부칙은 관련 개정 공포판을 target=law로 조회한다.
 - 조문·부칙 내용은 문자열/dict/list가 섞여 오므로 재귀로 편다. JO 조회에도 장·절 제목 단위(조문여부='전문')가 끼어 온다.
-- 인증키(OC)는 요청 URL에만 넣고, 응답·오류·캐시 어디에도 남기지 않는다.
+- 인증키(OC)는 요청 URL에만 넣고, 응답·오류·캐시 어디에도 남기지 않는다. 법제처 응답 속 상세 링크의 'OC=<키>'도 저장 전에 가리고, 0.3.0 전 버전이 남긴 캐시는 실행할 때 가린다.
 
 의존성: 표준 라이브러리만. Windows(PYTHONUTF8=1)·WSL 동일.
 실행:  python lawkit.py --mcp                       (Claude Code MCP 서버, stdio)
@@ -66,16 +66,61 @@ def _oc():
 
 
 # ---------- HTTP + cache ----------
+_CACHE_SCRUB = {"done": False, "lock": threading.Lock()}
+
+
 def _db():
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(CACHE_DIR / "cache.sqlite", timeout=30)  # 병렬 조회 중 쓰기 잠금 대기
     con.execute("CREATE TABLE IF NOT EXISTS c (k TEXT PRIMARY KEY, t REAL, v TEXT)")
+    if not _CACHE_SCRUB["done"]:
+        with _CACHE_SCRUB["lock"]:
+            if not _CACHE_SCRUB["done"]:
+                _scrub_cache(con)
+                _CACHE_SCRUB["done"] = True
     return con
+
+
+def _scrub_cache(con):
+    """캐시에 남은 'OC=<키>'를 가린다. 마지막으로 가린 때(meta oc_scrub_t, 1분 여유) 뒤에 쓴 행만 다시 본다.
+    0.3.0 전 버전이 같은 캐시를 계속 쓰더라도 다음 실행 때 가려진다.
+    2026-12-04 실측: 0.2.1 캐시(WSL 4,892행 중 391행, Windows 1,380행 중 155행)에 법령상세링크·자치법규상세링크로 키가 남아 있었다."""
+    con.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
+    con.execute("CREATE INDEX IF NOT EXISTS c_t ON c (t)")
+    row = con.execute("SELECT v FROM meta WHERE k='oc_scrub_t'").fetchone()
+    since, start = (float(row[0]) if row else -1.0), time.time()
+    for (k,) in con.execute("SELECT k FROM c WHERE t >= ? AND instr(v, 'OC=') > 0", (since,)).fetchall():
+        (v,) = con.execute("SELECT v FROM c WHERE k=?", (k,)).fetchone()
+        nv = _scrub_oc(v)
+        if nv != v:
+            con.execute("UPDATE c SET v=? WHERE k=?", (nv, k))
+    con.execute("REPLACE INTO meta VALUES ('oc_scrub_t', ?)", (repr(start - 60),))
+    con.commit()
+
+
+def _unit_cache_scrub():
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE c (k TEXT PRIMARY KEY, t REAL, v TEXT)")
+    con.executemany("INSERT INTO c VALUES (?, 0, ?)", [("a", '{"u":"x?OC=ab12&y"}'), ("b", '{"u":"none"}')])
+    _scrub_cache(con)
+    first = dict(con.execute("SELECT k, v FROM c")) == {"a": '{"u":"x?OC=***&y"}', "b": '{"u":"none"}'}
+    con.execute("INSERT INTO c VALUES ('c', ?, '{\"u\":\"z?OC=ab12\"}')", (time.time(),))  # 옛 버전이 그 뒤에 다시 씀
+    _scrub_cache(con)
+    return first and con.execute("SELECT v FROM c WHERE k='c'").fetchone()[0] == '{"u":"z?OC=***"}'
 
 
 def _public_url(path, params):
     """OC를 뺀 요청 URL. 응답의 source·오류문에는 이것만 쓴다."""
     return API + path + "?" + urllib.parse.urlencode(dict(params, type="JSON"))
+
+
+_OC_IN_TEXT = re.compile(r"(?<![A-Za-z0-9_])OC=(?!\*\*\*)[^&\"'\s<>\\]+")
+
+
+def _scrub_oc(raw):
+    """응답 원문 속 'OC=<값>'(법령상세링크·자치법규상세링크 등)을 'OC=***'로 바꾼다. 'OC=' 뒤만 바꾸고 키 글자 단독은 건드리지 않는다
+    (본문에 같은 글자가 있을 수 있어서). 2026-12-04 실측: 바꾸기 전 캐시 28행에 법령상세링크 2,156곳·자치법규상세링크 143곳."""
+    return _OC_IN_TEXT.sub("OC=***", raw)
 
 
 def _get(path, params, ttl, refresh=False, valid=None):
@@ -90,12 +135,14 @@ def _get(path, params, ttl, refresh=False, valid=None):
             cached = json.loads(row[1])
             if valid is None or valid(cached):
                 return cached, public
-    url = API + path + "?" + urllib.parse.urlencode(dict(params, OC=_oc(), type="JSON"))
+    oc = _oc()
+    url = API + path + "?" + urllib.parse.urlencode(dict(params, OC=oc, type="JSON"))
     last = None
     for _ in range(3):
         try:
             with _HTTP_SLOTS:
                 raw = urllib.request.urlopen(url, timeout=45).read().decode("utf-8", "ignore")
+            raw = _scrub_oc(raw)
             if raw.lstrip().startswith("<"):
                 raise RuntimeError("API가 HTML/XML을 반환(JSON 아님)")
             data = json.loads(raw)
@@ -197,17 +244,32 @@ def _search_all(name, target, refresh=False):
         return _search_all_fetch(name, target, key, refresh)
 
 
+def _search_params(target, name, page=None):
+    """lawSearch 인자. eflaw는 nw=1,2,3(연혁·시행예정·현행)을 명시한다.
+    2026-12-04 실측: nw를 빼면 현행 1판만 온다(법인세법 totalCnt 3 / nw=1,2,3이면 618). selftest '연혁 페이지네이션: 법인세법 50건 초과'가 통과하던 때는 빼도 전체가 왔다."""
+    p = dict(target=target, query=name, display=PAGE)
+    if target == "eflaw":
+        p["nw"] = "1,2,3"
+    if page is not None:
+        p["page"] = page
+    return p
+
+
 def _search_all_fetch(name, target, key, refresh):
-    fetch = lambda page: _aslist(_get("lawSearch.do", dict(target=target, query=name, display=PAGE, page=page), TTL_VERSIONS, refresh, valid=_is_law_search)[0]
+    fetch = lambda page: _aslist(_get("lawSearch.do", _search_params(target, name, page), TTL_VERSIONS, refresh, valid=_is_law_search)[0]
                                  .get("LawSearch", {}).get("law"))
-    first, _ = _get("lawSearch.do", dict(target=target, query=name, display=PAGE, page=1), TTL_VERSIONS, refresh, valid=_is_law_search)
+    first, _ = _get("lawSearch.do", _search_params(target, name, 1), TTL_VERSIONS, refresh, valid=_is_law_search)
+    if not _is_law_search(first):  # 인증키 오류·IP 미등록이면 '정확 일치 없음'이 아니라 원인을 보여 준다
+        raise RuntimeError(f"법제처 법령 검색 응답이 예상 형식이 아님(인증키·IP 등록·요청 확인): {json.dumps(first, ensure_ascii=False)[:200]}")
     pages = [_aslist(first.get("LawSearch", {}).get("law"))]
     try:
         total = int(first.get("LawSearch", {}).get("totalCnt") or 0)
     except (TypeError, ValueError):
         total = 0
+    if total > PAGE * 30:
+        raise LookupError(f"'{name}' 검색 결과 {total}건: 3,000건을 넘어 판 목록을 다 받지 못함. 법령명을 정확히 넣을 것")
     if total > PAGE:
-        last = min(30, -(-total // PAGE))  # 3,000판 이상은 없다고 본다
+        last = -(-total // PAGE)
         with ThreadPoolExecutor(WORKERS) as pool:
             pages += list(pool.map(fetch, range(2, last + 1)))
     elif len(pages[0]) == PAGE:  # totalCnt가 없으면 예전처럼 차례로
@@ -217,6 +279,9 @@ def _search_all_fetch(name, target, key, refresh):
             if len(laws) < PAGE:
                 break
             page += 1
+    got = sum(len(p) for p in pages)
+    if total and got != total:
+        raise LookupError(f"'{name}' 검색 결과를 {got}건 받았는데 totalCnt는 {total}건. refresh로 다시 조회")
     rows, cands = [], []
     for laws in pages:
         for l in laws:
@@ -243,7 +308,7 @@ def law_versions(name, refresh=False):
     rows = _search_all(name, "eflaw", refresh)
     rows.sort(key=lambda l: (l.get("시행일자", ""), l.get("공포일자", ""), l.get("법령일련번호", "")), reverse=True)
     return dict(name=name, count=len(rows), versions=[dict(mst=l["법령일련번호"], efYd=l["시행일자"], pubDate=l["공포일자"], pubNo=l["공포번호"], kind=l.get("제개정구분명")) for l in rows],
-                source=_public_url("lawSearch.do", dict(target="eflaw", query=name, display=PAGE)))
+                source=_public_url("lawSearch.do", _search_params("eflaw", name)))
 
 
 def resolve_mst(name, efYd=None, refresh=False):
@@ -837,6 +902,9 @@ def _unit_checks():
         ("_jo 정상 경계", lambda: _jo("제1조") == "000100" and _jo("제100조의2") == "010002" and _jo("103의30") == "010330" and _jo("010330") == "010330"),
         ("_jo 비정상 거부", lambda: all(_raises(_jo, s) for s in ["제1조abc", "제1조제2항", "1.5", "제0조", "제12345조"])),
         ("_efyd 검증", lambda: _efyd("2026-01-02") == "20260102" and _raises(_efyd, "0102")),
+        ("eflaw 연혁 검색은 nw=1,2,3 명시(현행만 오는 것 방지)", lambda: _search_params("eflaw", "법인세법", 2) == dict(target="eflaw", query="법인세법", display=PAGE, nw="1,2,3", page=2) and "nw" not in _search_params("law", "법인세법")),
+        ("응답 속 OC=값 링크를 가림(키 단독 문자열·OC=***·TOC= 같은 본문은 그대로)", lambda: _scrub_oc('{"l":"/DRF/lawService.do?OC=ab12&target=law","t":"ab12","m":"?OC=***&x","n":"TOC=5mg"}') == '{"l":"/DRF/lawService.do?OC=***&target=law","t":"ab12","m":"?OC=***&x","n":"TOC=5mg"}'),
+        ("캐시의 OC=키 가림: 처음 열 때 전체, 그 뒤엔 새로 쓴 행(옛 버전이 다시 써도)", _unit_cache_scrub),
         ("공개 URL에 인증키 없음", lambda: "OC=" not in _public_url("lawService.do", dict(target="law", MST="1", JO="000100"))),
         ("MCP initialize 미지원 버전 협상", lambda: handle_rpc(json.dumps(dict(jsonrpc="2.0", id=1, method="initialize", params=dict(protocolVersion="2099-01-01"))))["result"]["protocolVersion"] == SUPPORTED_PROTOCOLS[0]),
         ("MCP parse error -32700", lambda: handle_rpc("{bad")["error"]["code"] == -32700),
@@ -880,6 +948,7 @@ def _live_checks():
         ("흔한 단어는 AND에서 빠지고 note에 남음(가지급금 642건)", lambda: "AND에서 뺌" in nts_search("가지급금 인정이자", scope="body")["note"]),
         ("예규 요약표에 사실관계가 뽑힘(서면-2024-법규국조-3783)", lambda: "A법인은 해외소재 지주회사" in (lambda p: (nts_pack(["200000000000013380"], p), open(p, encoding="utf-8").read())[1])(str(CACHE_DIR / "selftest_triage.md"))),
         ("조문 기준일 생략: 오늘까지 시행된 판의 시행일 본문", lambda: (lambda r: r["requestedDate"] == time.strftime("%Y%m%d") and r["efYd"] <= r["requestedDate"] and r["source_metadata_matched"] and "target=eflaw" in r["source"])(law_article("부가가치세법", "제60조"))),
+        ("캐시 전체에 OC=키 없음(0.3.0 전 버전이 쓴 행은 실행할 때마다 가림)", lambda: not any(_OC_IN_TEXT.search(v) for (v,) in _db().execute("SELECT v FROM c WHERE instr(v, 'OC=') > 0"))),
     ]
     ok = True
     for label, fn in checks:
