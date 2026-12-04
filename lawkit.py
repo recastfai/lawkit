@@ -9,6 +9,7 @@ korean-law MCP와 함께 쓰는 보완 도구다. 세무 검토에서 자주 막
   4) 조문 안의 참조 조문·위임 문구 따라가기            → law_refs
   5) 국세청 예규를 제목+본문으로 검색                → nts_search
   6) 예규 요약표(사실관계·질의요지·요지 앞부분)·본문 묶음 파일 → nts_pack
+  7) 조례·규칙(자치법규) 기준일 판 조문·판 목록(폐지 판 포함), 부칙 시행일 단서 경고 → ordin_article / ordin_versions
      예규 본문(요지·회신·질의내용 전문)은 법제처 API에 없어 taxlaw.nts.go.kr에서 받는다.
 
 설계 메모(2026-09 실측)
@@ -28,13 +29,15 @@ korean-law MCP와 함께 쓰는 보완 도구다. 세무 검토에서 자주 막
        python lawkit.py refs "법인세법 시행령" 제89조
        python lawkit.py nts 가지급금 [--scope both|title|body] [--display 20] [--page 1]
        python lawkit.py pack 200000000000013380 010000000000025173 --out triage.md [--full]
+       python lawkit.py ordin "서울특별시 시세 감면 조례" 제3조 [--efyd 20200601] [--ordin-id ID]   (조 생략 시 목차)
+       python lawkit.py ordin-versions "서울특별시 시세 감면 조례"
        python lawkit.py --selftest                   (오프라인 단위검사 → 네트워크 preflight → 실 API 6건)
 인증키: 환경변수 LAW_OC. 없으면 ~/.claude.json 의 mcpServers.korean-law.env.LAW_OC 를 읽는다.
 """
 import json, os, re, sys, time, sqlite3, hashlib, urllib.request, urllib.parse, argparse, pathlib, threading
 from concurrent.futures import ThreadPoolExecutor
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 API = "https://www.law.go.kr/DRF/"
 CACHE_DIR = pathlib.Path(os.environ.get("LAWKIT_CACHE", pathlib.Path.home() / ".cache" / "lawkit"))
@@ -624,6 +627,1183 @@ def law_refs(name, jo, efYd=None, refresh=False):
     return dict(name=name, jo=art["jo"], version=art["version"], refs=refs, delegations=delegations[:20], link=art["link"])
 
 
+# ---------- 자치법규(조례·규칙) ----------
+# 법제처 lawSearch target=ordin: nw=1 현행, nw=2 연혁(개정 전·폐지 판 포함). 판 하나 = 자치법규일련번호(MST).
+# 같은 조례의 판은 자치법규ID로 묶인다(이름이 바뀌어도, 전부개정이어도 대개 같은 ID). 지자체 통합이나 옛 조례를 폐지하고 새로 만든 조례는 ID가 다르다.
+# 2026-12-04 실측: 서울특별시 시세 감면 조례 ID 2000202 = 71판('서울특별시세감면조례' 시절 포함).
+# 광주광역시 시세 감면 조례(ID 2035993)는 2026-07-01 '폐지' 판으로 끝나고 지자체명이 '(구)광주광역시'(전남광주통합특별시 출범).
+# 2007년 전 광주는 '광주광역시세감면조례'(ID 2035920)라 다른 조례로 본다. 제주·전북·경기·강남구 감면 조례는 폐지 기록 없는 옛 ID가 같은 이름으로 남아 있다.
+# 자치법규 API는 공포 단위로만 판을 나누고, 시행일자가 부칙과 다를 때가 있다. 그래서 그 판 본문의 부칙을 읽는다.
+#  - 일부 조항만 늦게 시행(서울 2020-07-16 판 "다만, 제5조제1항 … 개정규정은 2021년 1월 1일부터 시행") → 경고·개정 전 문언
+#  - 시행일자가 공포일로 적혔지만 그 판 자신의 부칙(머리 공포번호로 찾음)이 조례 전체를 늦게 시행(수원 시세 감면 조례 2019-05-17 판 → 부칙 2019-07-01)
+#    → 자기 부칙 문구가 모두 기준일 뒤일 때만 그 판을 건너뜀. 하나라도 이미 시행(공포한 날 등)이면 건너뛰지 않고 경고(장수군 2023-12-01 판)
+#  - 같은 날 공포된 판이 여럿(김제 2023-12-19 제1624호·제1628호)이면 날짜만 있는 머리로는 자기 부칙을 가리지 않음
+#  - 시행일자 99991231(강남구 구세 감면 조례 2008-05-09 판) → 부칙의 시행일로 바꿔 봄, 못 찾으면 실패
+#  - '공포 후 N개월이 경과한 날' = 공포일+N+1일(법제처 법령 시행일자 실측)
+#  - 공포일 ≤ 기준일 < 법제처 시행일자인 뒤 판은 부칙을 읽어, 조례 전체가 이미 시행됐으면 그 판을 고르고 일부만이면 경고·later_article(세종 2022-12-20 판)
+#  - 유효기간·적용시한은 판 자신의 부칙에 적힌 것만 경고한다. 누적 부칙의 옛 시한과 본칙의 유효기간 조문은 판단하지 않는다
+#  - 부칙의 '제N조'는 그 판에서 실제로 바뀐 조(직전 판과 조문 비교) 안에 들 때만 이 조례의 조로 믿는다. 아니면 일괄·타법개정 부칙으로 보고
+#    (구리시 시세감면 조례 2024-05-03 판: '29개 조례의 일부개정에 관한 조례' 부칙 '제1조부터 제6조까지 … 2024년 5월 17일부터', 실제로 바뀐 조는 제4조뿐)
+#    바뀐 조를 물을 때만 경고한다. 법제처 제개정구분은 이런 판도 '일부개정'이라 구분으로는 못 가린다
+#  - 부칙 머리 형식(현행 감면 조례 160판 표본, 2026-12-04): <제7609호,2020.7.16> · (2019.05.17 조례 제3910호) · <2018-04-23 조례 제5961호>
+#    · 〈2017ㆍ3ㆍ15 조례 제1234호〉 · [1999-06-23] · <조례 제1557호>(날짜 없음) · <2026. 4. 3. 조례 제2097호(닫는 꺾쇠 없음) · 머리 없음(제정·전부개정 부칙)
+#    공포번호가 판 목록에 있으면 그 판의 공포일을 쓴다(머리 날짜가 판 공포일과 1년 다른 경우가 있었음: 2032387).
+#  - 같은 표본에서 판 자신의 개정 부칙이 본문 부칙에 없는 판이 있었다(빈 부칙 1, 최근 부칙 누락 3, 머리 없는 끝 부칙 1 / 160) → 경고
+_ORDIN_REPEAL = ("폐지", "타법폐지", "일괄폐지")
+_ORDIN_SEARCH_MAX = PAGE * 10      # 조례 하나의 판은 수십~백여 개. 이보다 많으면 이름이 너무 넓다
+_ORDIN_ADDENDA_MAX = 6000
+_ORDIN_BRACKETS = (r"<([^<>]{1,250})>|<([^<>]{1,60}?호)(?=\s+[^\s>,])|〈([^〈〉]{1,120})〉"
+                   r"|\[([^\[\]]{0,60}\d{4}[^\[\]]{0,60})\]")
+# '부칙 (○○ 일괄개정조례) <제1536호, 2024.8.14.>'처럼 제목 괄호 뒤의 머리도 읽는다. 뒤에 '제N조에·의·제N항…'이 오면 본문 속 인용이라 머리로 보지 않는다.
+_ORDIN_HEAD = re.compile(r"부\s*칙\s*(?:(?:\([^()]{1,80}\)\s*)?(?:" + _ORDIN_BRACKETS + r")"
+                         r"|\(([^()]{0,60}(?:\d{4}|제\s*\d+\s*호)[^()]{0,200})\))"
+                         r"(?!\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*(?:에|의|제\s*\d|및|와|과|를|을))")
+_ORDIN_HEAD_DATE = re.compile(r"(?<!\d)(\d{4})\s*(?:[.\-ㆍ·]|년)\s*(\d{1,2})\s*(?:[.\-ㆍ·]|월)\s*(\d{1,2})")
+_ORDIN_HEAD_NO = re.compile(r"제\s*(\d[\d,]*)\s*호|조례?\s*제?\s*(\d[\d,]*)(?![\d,.\-ㆍ·년월])")
+_ORDIN_UNTIL = r"(?:\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일\s*까지\s*)?"
+_ORDIN_WHEN = re.compile(
+    r"(?:(?<!\d)(?P<y>\d{4})\s*년\s*(?P<m>\d{1,2})\s*월\s*(?P<d>\d{1,2})\s*일"
+    r"|(?<!\d)(?P<y2>\d{4})\s*\.\s*(?P<m2>\d{1,2})\s*\.\s*(?P<d2>\d{1,2})\s*\.?"
+    r"|공포\s*(?:(?:한|하는)\s*날|일)?\s*(?:로부터|부터|후)\s*(?P<n>\d+)\s*(?P<u>개월|월|년|일)이?\s*(?:경과한|지난)\s*날"
+    r"|(?P<now>공포\s*(?:(?:한|하는)\s*날|일)))\s*(?:로)?부터\s*" + _ORDIN_UNTIL + r"시행")
+_ORDIN_FROM = re.compile(r"부터\s*" + _ORDIN_UNTIL + r"시행")
+_ORDIN_ART = re.compile(r"제\s*(\d+)\s*조(?:\s*의\s*(\d+))?")
+_ORDIN_ART_TITLE = re.compile(r"(?:부\s*칙\s*)?제\s*\d+\s*조(?:\s*의\s*\d+)?\s*(?:\(([^()]{1,40})\)|【([^【】]{1,40})】|\[([^\[\]]{1,40})\]|〔([^〔〕]{1,40})〕)")
+_ORDIN_RANGE = re.compile(r"제\s*(\d+)\s*조(?:\s*의\s*\d+)?\s*(?:부터|에서|내지|[~∼～])\s*제\s*(\d+)\s*조(?:\s*의\s*\d+)?")
+_ORDIN_ADDENDA_REF = re.compile(r"부\s*칙\s*$")
+_ORDIN_RANGE_BR = re.compile(r"제\s*(\d+)\s*조(?:\s*의\s*(\d+))?\s*(?:부터|에서|내지|[~∼～])\s*제\s*(\d+)\s*조(?:\s*의\s*(\d+))?")
+_ORDIN_ANNEX = re.compile(r"별\s*표\s*(?:제\s*)?\d|별\s*지\s*(?:제\s*)?\d|\d+\s*호\s*서\s*식")  # '감면신청 서식 전산화'처럼 번호 없는 낱말은 아님
+_ORDIN_FOREIGN = re.compile(r"(?:조례|규칙)\s*[」』]?\s*$")
+_ORDIN_LAWNAME = re.compile(r"(?:조례|규칙|법률|법|령)\s*[」』]?\s*$")
+_ORDIN_QUOTED = re.compile(r"“[^“”]{0,400}”|\"[^\"]{0,400}\"|‘[^‘’]{0,200}’")  # 개정 문구(인용부호 안)는 단서의 대상이 아님
+_ORDIN_PROVISO = re.compile(r"\s*(?:다만|단)\s*,")
+_ORDIN_THIS = re.compile(r"(?:이|같은)\s*(?:조례|규칙)\s*$")
+_ORDIN_ANNOT = re.compile(r"[<〈\[]\s*(?:본조\s*)?(?:개정|신설|삭제|전문\s*개정|제목\s*개정|조\s*번호\s*변경|이동|종전)[^<>〈〉\[\]]{0,80}[>〉\]]")
+_ORDIN_TITLE_WORDS = re.compile(r"시행일|적용례|경과조치|유효기간|적용시한|다른\s*조례")
+_ORDIN_CITE_NEXT = re.compile(r"\s*(?:제\s*\d+\s*[항호목]|단서|본문|전단|후단|및|,|ㆍ|·)|\s+(?:은|는|의|을|를|에|와|과)(?=\s|,|$)")
+_ORDIN_OTHER_LAW = re.compile(r"일괄|타법|\d+\s*개\s*조례")
+_ORDIN_CITED_LABEL = "부칙의 일부 조(일괄·타법개정이거나 부칙의 조 번호가 그 판에서 바뀐 조와 맞지 않아 이 조례의 어느 조인지 미확인)"
+_ORDIN_OTHER_ART = re.compile(r"제\s*(\d+)\s*조\s*\(\s*다른\s*(?:조례|법령)\s*의?\s*(?:개정|관계)\s*\)")
+_ORDIN_CIRCLED = re.compile("[\u2460-\u2473\u3251-\u325f\u32b1-\u32bf]")
+_ORDIN_ADD_HANG = re.compile(r"부\s*칙\s*제\s*(\d+)\s*조\s*제\s*(\d+)\s*항")
+_ORDIN_AMEND_THIS = re.compile(r"일부를\s*다음과\s*같이\s*개정")
+_ORDIN_EXPIRE = re.compile(r"(?<!\d)(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일\s*까지\s*(?:그\s*)?(?:효력을\s*가진다|적용한다|유효하다|시행한다)")
+_ORDIN_BODY_NO = re.compile(r"\s*제\s*(\d+)\s*조(?:\s*의\s*(\d+))?")
+_ORDIN_HEADING = re.compile(r"제\s*\d+\s*(장|절|관|편)")
+
+
+def _is_ordin_search(d):
+    return isinstance(d, dict) and isinstance(d.get("OrdinSearch"), dict)
+
+
+def _has_ordin_body(d):
+    s = d.get("LawService") if isinstance(d, dict) else None
+    return isinstance(s, dict) and isinstance(s.get("자치법규기본정보"), dict)
+
+
+def _ordin_checked(data, ok, what):
+    """_get은 형식이 틀린 응답(인증키 오류 등)도 돌려준다. 그대로 쓰면 KeyError만 나므로 원인을 보여 주고 멈춘다."""
+    if not ok(data):
+        raise RuntimeError(f"법제처 {what} 응답이 예상 형식이 아님(인증키·요청 확인): {json.dumps(data, ensure_ascii=False)[:200]}")
+    return data
+
+
+def _ordin_norm(s):
+    """이름 비교용: 공백을 없애고 가운뎃점 변형(U+00B7·U+318D·U+30FB·U+2027·U+2219)을 하나로."""
+    return re.sub(r"\s+", "", str(s or "")).translate({ord(c): "·" for c in "ㆍ・‧∙"})
+
+
+def _ordin_search_all(name, refresh=False):
+    """연혁 포함(nw=2) 검색 결과 전부. 100건씩 받고, 받은 건수가 totalCnt와 다르면 실패한다."""
+    params = lambda page: dict(target="ordin", query=name, display=PAGE, page=page, nw="2")
+    fetch = lambda page: _ordin_checked(_get("lawSearch.do", params(page), TTL_VERSIONS, refresh, valid=_is_ordin_search)[0],
+                                        _is_ordin_search, "자치법규 검색")["OrdinSearch"]
+    root = fetch(1)
+    try:
+        total = int(root.get("totalCnt"))
+    except (TypeError, ValueError):
+        raise RuntimeError(f"'{name}' 자치법규 검색 응답에 totalCnt가 없어 판 목록을 다 받았는지 알 수 없음") from None
+    if total > _ORDIN_SEARCH_MAX:
+        raise LookupError(f"'{name}' 검색 결과 {total}건. 지자체명을 넣은 조례 이름으로 좁힐 것(예: '서울특별시 시세 감면 조례')")
+    rows = _aslist(root.get("law"))
+    if total > PAGE:
+        with ThreadPoolExecutor(WORKERS) as pool:
+            for more in pool.map(lambda page: _aslist(fetch(page).get("law")), range(2, -(-total // PAGE) + 1)):
+                rows += more
+    if len(rows) != total:
+        raise LookupError(f"'{name}' 판 목록을 {len(rows)}건 받았는데 totalCnt는 {total}건. refresh=true로 다시 조회")
+    return rows, total
+
+
+def _ordin_version(row):
+    return dict(mst=str(row.get("자치법규일련번호", "")), ordinId=str(row.get("자치법규ID", "")),
+                name=row.get("자치법규명"), org=row.get("지자체기관명"), kind=row.get("자치법규종류"),
+                efYd=str(row.get("시행일자", "")), pubDate=str(row.get("공포일자", "")),
+                pubNo=str(row.get("공포번호", "")), change=row.get("제개정구분명"))
+
+
+def _ordin_sortkey(v):
+    return (v["efYd"], v["pubDate"], int(v["mst"]) if str(v["mst"]).isdigit() else 0)
+
+
+def _ordin_summary(k, g):
+    g = sorted(g, key=_ordin_sortkey)
+    return dict(ordinId=k, org=g[-1]["org"], names=sorted({v["name"] for v in g}), count=len(g),
+                first_efYd=g[0]["efYd"], last_efYd=g[-1]["efYd"], last_change=g[-1]["change"],
+                repealed=g[-1]["change"] in _ORDIN_REPEAL)
+
+
+def _ordin_groups(name, refresh=False):
+    """검색 결과를 자치법규ID별로 묶는다. matched = 판 이름 하나라도 name과 같은(공백 무시) ID."""
+    rows, total = _ordin_search_all(name, refresh)
+    want = _ordin_norm(name)
+    if not any(_ordin_norm(r.get("자치법규명")) == want for r in rows) and re.search(r"[·ㆍ・‧∙]", name):
+        # 법제처 검색은 가운뎃점 글자가 다르면 못 찾는다('부과·징수'(U+00B7)로는 0건, 'ㆍ'(U+318D)로는 찾음, 2026-12-05 5차 리뷰)
+        seen = {str(r.get("자치법규일련번호")) for r in rows}
+        for dot in ("ㆍ", "·"):
+            alt = re.sub(r"[·ㆍ・‧∙]", dot, name)
+            if alt != name:
+                more, _ = _ordin_search_all(alt, refresh)
+                rows += [r for r in more if str(r.get("자치법규일련번호")) not in seen]
+                seen |= {str(r.get("자치법규일련번호")) for r in more}
+        total = len(rows)
+    groups = {}
+    for row in rows:
+        v = _ordin_version(row)
+        groups.setdefault(v["ordinId"], []).append(v)
+    matched = [k for k, g in groups.items() if any(_ordin_norm(v["name"]) == want for v in g)]
+    if not matched:
+        cands = [dict(ordinId=k, org=s["org"], names=s["names"][-2:]) for k, s in ((k, _ordin_summary(k, g)) for k, g in list(groups.items())[:10])]
+        raise LookupError(f"'{name}'과 이름이 같은 자치법규 없음(공백 무시, 연혁 포함). 법제처 표기대로 지자체명을 넣을 것. 후보: "
+                          + json.dumps(cands, ensure_ascii=False))
+    return groups, matched, total
+
+
+def ordin_versions(name, refresh=False):
+    """조례·규칙의 판 목록(연혁, 폐지 판 포함). name과 이름(공백 무시)이 같은 판이 하나라도 있는 자치법규ID를 고르고
+    그 ID의 판을 전부 준다(이름이 바뀐 옛 판 포함). 같이 검색된 다른 ID는 others로 따로 알린다."""
+    groups, matched, total = _ordin_groups(name, refresh)
+    others = [_ordin_summary(k, g) for k, g in groups.items() if k not in matched]
+    versions = sorted((v for k in matched for v in groups[k]), key=_ordin_sortkey, reverse=True)
+    return dict(name=name, count=len(versions), ids=[_ordin_summary(k, groups[k]) for k in matched], versions=versions,
+                others=others[:20], others_total=len(others), search_total=total, history_coverage_verified=False,
+                note="efYd는 법제처 검색 결과의 시행일자 그대로다(99991231=미상, 부칙과 다를 수 있음. ordin_article은 부칙으로 바로잡는다). "
+                     "자치법규ID가 다르면 별개 조례로 본다(지자체 통합, 옛 조례를 폐지하고 새로 만든 경우 등). 옛 이름 조례는 others에서 찾아 "
+                     "그 이름이나 ordin_article의 ordinId로 조회한다. 법제처 연혁에 빠진 판이 있는지는 확인하지 않았다.",
+                source=_public_url("lawSearch.do", dict(target="ordin", query=name, display=PAGE, nw="2")))
+
+
+def _ordin_select(versions, requested):
+    """기준일에 시행 중이던 판. 같은 날 판이 여럿이면 공포일·일련번호가 가장 늦은 것.
+    자치법규ID가 여럿이면 ID마다 기준일 현재 최신 판을 보고 폐지되지 않은 것만 후보로 삼는다.
+    기준일 현재 폐지면 LookupError(폐지 전 판으로 대체하지 않음). 후보가 둘 이상이면 LookupError(ordinId로 지정)."""
+    rows = sorted((v for v in versions if v["efYd"] and v["efYd"] <= requested), key=_ordin_sortkey, reverse=True)
+    if not rows:
+        first = min((v["efYd"] for v in versions if v["efYd"]), default="?")
+        raise LookupError(f"{requested} 이전에 시행된 판 없음(가장 이른 시행일 {first})")
+    latest = {}
+    for v in rows:
+        latest.setdefault(v["ordinId"], v)
+    odd = [v for v in latest.values() if "폐지" in str(v["change"]) and v["change"] not in _ORDIN_REPEAL]
+    if odd:
+        raise LookupError(f"제개정구분 '{odd[0]['change']}'(일련번호 {odd[0]['mst']})의 의미를 확인하지 못해 판을 고르지 않음")
+    alive = [v for v in latest.values() if v["change"] not in _ORDIN_REPEAL]
+    if not alive:
+        last = rows[0]
+        head = f"{requested} 기준 폐지됨: {last['name']}({last['org']}) {last['efYd']} 시행 '{last['change']}'(일련번호 {last['mst']})"
+        if all(v["change"] in _ORDIN_REPEAL for v in versions if v["ordinId"] == last["ordinId"]):
+            raise LookupError(head + ". 법제처 연혁에 폐지 전 판이 없음")
+        prev = (datetime.strptime(last["efYd"], "%Y%m%d") - timedelta(days=1)).strftime("%Y%m%d")
+        raise LookupError(head + f". 폐지 전 판은 efYd={prev} 이전으로 조회")
+    if len(alive) > 1:
+        desc = "; ".join(f"ordinId {v['ordinId']}('{v['name']}', {v['org']}, 기준일 현재 {v['efYd']} {v['change']} 판)"
+                         for v in sorted(alive, key=_ordin_sortkey, reverse=True))
+        raise LookupError(f"{requested}에 시행 중인 같은 이름 조례가 둘 이상(폐지 기록이 없는 옛 조례일 수 있음): {desc}. "
+                          "ordin_versions로 판 범위를 보고 ordinId를 지정해 다시 조회")
+    sel = alive[0]
+    same = [v for v in rows if v["ordinId"] == sel["ordinId"] and v["efYd"] == sel["efYd"]]
+    return sel, len(same)
+
+
+def _ordin_no(unit):
+    """조문번호 '000402'(조4+가지2) 또는 ['000402','000402'] → (4, 2). 숫자만 오면 조문가지번호를 붙인다."""
+    raw = unit.get("조문번호")
+    vals = [str(x).strip() for x in raw] if isinstance(raw, list) else [str(raw or "").strip()]
+    s = vals[0] if vals else ""
+    if re.fullmatch(r"\d{6}", s):
+        return int(s[:4]), int(s[4:])
+    if re.fullmatch(r"\d{1,4}", s):
+        b = str(unit.get("조문가지번호") or "0").strip()
+        return int(s), int(b) if b.isdigit() else 0
+    return None
+
+
+def _ordin_text(x):
+    out = []
+
+    def visit(v):
+        if isinstance(v, str):
+            out.append(v)
+        elif isinstance(v, list):
+            for i in v:
+                visit(i)
+        elif isinstance(v, dict):
+            for i in v.values():
+                visit(i)
+    visit(x)
+    return re.sub(r"\s+", " ", " ".join(out)).strip()
+
+
+def _ordin_unit_no(unit):
+    """조 번호 → ((조, 가지), 어긋남). 본문 머리('제4조의2(…)')가 있으면 그것을 따른다.
+    2026-12-04 실측: 강남구 구세 감면 조례 2008-03-07 판(1044581)은 조 38개 중 34개가 조문번호 필드와 본문 머리가 달랐다."""
+    no = _ordin_no(unit)
+    m = _ORDIN_BODY_NO.match(_ordin_text(unit.get("조내용")))
+    if m:
+        head = (int(m.group(1)), int(m.group(2) or 0))
+        return head, no is not None and no != head
+    return no, False
+
+
+def _ordin_link(mst):
+    return "https://www.law.go.kr/LSW/ordinInfoP.do?ordinSeq=" + urllib.parse.quote(str(mst))
+
+
+def _ymd_shift(ymd, n, unit):
+    d = datetime.strptime(ymd, "%Y%m%d")
+    if unit == "일":
+        return (d + timedelta(days=n)).strftime("%Y%m%d")
+    total = d.month - 1 + (n * 12 if unit == "년" else n)
+    y, m = d.year + total // 12, total % 12 + 1
+    last = (datetime(y + (m == 12), m % 12 + 1, 1) - timedelta(days=1)).day
+    return f"{y:04d}{m:02d}{min(d.day, last):02d}"
+
+
+def _ordin_after(prom, n, unit):
+    """'공포 후 N개월(년·일)이 경과한 날' = 공포 다음 날부터 세어 N이 끝난 다음 날 = 공포일 + N + 1일.
+    2026-12-04 실측(법제처 법령 시행일자, 개인정보 보호법 등 10개 법률): 개월 41건·년 6건 모두 공포일+N+1일
+    (예: 중대재해 처벌 등에 관한 법률 공포 2021-01-26, '공포 후 1년이 경과한 날' → 시행 2022-01-27). 일 단위는 실측 없이 같은 방식."""
+    base = _ymd_shift(prom, n, "개월" if unit == "월" else unit)
+    return (datetime.strptime(base, "%Y%m%d") + timedelta(days=1)).strftime("%Y%m%d")
+
+
+def _ordin_ymd(y, m, d):
+    """있는 날짜면 YYYYMMDD, 아니면 None(머리 오타 '2019.2.30'·'20201.5.28' 등)."""
+    try:
+        s = f"{int(y):04d}{int(m):02d}{int(d):02d}"
+        datetime.strptime(s, "%Y%m%d")
+    except ValueError:
+        return None
+    return s if "1900" <= s[:4] <= "2100" else None
+
+
+def _ordin_pubno(s):
+    return re.sub(r"\D", "", str(s or "")).lstrip("0") or None
+
+
+def _ordin_strip_titles(sent):
+    """부칙 자신의 조 제목('제1조(시행일)'·'제1조【시행일】'·'제1조 [시행일]')을 지운다. [ ]는 시행일·적용례 같은 제목 낱말일 때만(장수군 1877977 '제1조 [시행일]'). 타법개정 부칙의 '(○○ 일괄개정조례) 제1조(시행일)'처럼 문장 중간이어도.
+    제목 뒤에 조사가 바로 붙거나('제5조(공연장에 대한 감면)의') 제N항·단서·및이 오면('제31조(감면신청 등) 제1항 단서') 본칙 조 인용이라 남긴다."""
+    def repl(m):
+        if _ORDIN_TITLE_WORDS.search(m.group(1) or m.group(2) or m.group(3) or m.group(4)):
+            return " "
+        if m.group(3) is not None or m.group(4) is not None:
+            return m.group(0)  # '[별표 1]'·'[본조신설 …]' 같은 표시는 남김
+        rest = sent[m.end():]
+        if _ORDIN_CITE_NEXT.match(rest) or (rest[:1] and not rest[:1].isspace() and rest[:1] not in "①②③④⑤⑥⑦⑧⑨⑩"):
+            return m.group(0)  # '제31조(감면신청 등) 제1항 단서', '제5조(…)의' 같은 본칙 인용
+        return " "
+    return _ORDIN_ART_TITLE.sub(repl, sent)
+
+
+def _ordin_segments(addenda, nos=None, only_prom=None):
+    """부칙 전문 → 개정 부칙 조각 [dict(head, prom, no, body)]. 첫 머리 앞(제정·전부개정 부칙 등)은 머리 없는 조각(head "").
+    no = 머리의 공포번호. prom = no가 nos({공포번호: 공포일}, 판 목록)에 있으면 그 공포일, 없으면 머리 날짜(없는 날짜면 None).
+    머리 날짜와 판 목록 공포일이 다를 때: 다른 조각의 머리 날짜가 판 목록 공포일과 같으면 판 목록 공포번호가 틀린 것으로 보고 머리 날짜를 쓴다
+    (성주군 군세 감면 조례 1880007: 판 목록은 제2502호 2024-05-16, 부칙은 '제2502호, 2023. 12. 11.'과 '2024.5.16. 조례 제2522호').
+    아니면 머리 날짜 오기로 보고 판 목록 공포일을 쓴다('2026ㆍ4ㆍ17 조례 제2957호', 판 목록 2025-04-17).
+    머리가 하나도 없고 only_prom이 있으면(제정·전부개정 판 자신의 부칙뿐) 그 공포일로 본다."""
+    heads = list(_ORDIN_HEAD.finditer(addenda))
+    segs = []
+    first = addenda[: heads[0].start()] if heads else addenda
+    if first.strip():
+        segs.append(dict(head="", raw="", prom=None if heads else only_prom, no=None, body=first))
+    parsed = []
+    for i, m in enumerate(heads):
+        head = next((g for g in m.groups() if g is not None), "").strip()
+        hn = _ORDIN_HEAD_NO.search(head)
+        no = _ordin_pubno(next(g for g in hn.groups() if g)) if hn else None
+        hd = _ORDIN_HEAD_DATE.search(head)
+        parsed.append((head, no, _ordin_ymd(*hd.groups()) if hd else None, addenda[m.end(): heads[i + 1].start() if i + 1 < len(heads) else len(addenda)], m.group(0)))
+    hdates = [p[2] for p in parsed]
+    for j, (head, no, hdate, body, raw) in enumerate(parsed):
+        listed = (nos or {}).get(no) if no else None
+        if listed and hdate and hdate != listed and listed in hdates[:j] + hdates[j + 1:]:
+            prom = hdate
+        else:
+            prom = listed or hdate
+        segs.append(dict(head=head, raw=raw, prom=prom, no=no, body=body))
+    return segs
+
+
+def _ordin_own(segs, sel, same_pub):
+    """판 sel 자신의 개정 부칙 조각 번호(집합). ① 머리 공포번호 = 판 공포번호. ② 없으면 only_prom으로 공포일이 붙은 머리 없는 조각
+    (제정·전부개정 판이고 부칙에 머리가 없음). ③ 그래도 없으면 공포일이 같은 조각이 하나뿐이고 그날 공포된 판도 하나일 때 그 조각
+    (머리 번호 오기: 양주시 시세 감면 조례 2130639는 판 공포번호 1525, 부칙 머리 제1526호). 같은 날 공포된 판이 여럿이면 날짜로 가리지 않는다
+    (2026-12-04 재리뷰: 김제시 시세 감면 조례 2023-12-19 제1624호 2024-01-18 시행·제1628호 공포한 날 시행).
+    ①은 조각 공포일(_ordin_segments가 정한 prom)이 판 공포일과 같아야 한다(성주군 군세 감면 조례 1880007: 법제처 공포번호 2502·공포일 2024-05-16인데
+    부칙 '제2502호'는 2023-12-11 조각이고 그날 조각은 '제2522호 … 2024년 5월 17일부터 시행')."""
+    segs = [g if g["body"].strip() else dict(g, no=None, prom=None, head="빈 조각") for g in segs]  # 빈 조각은 자기 부칙으로 세지 않음(강원 1819265)
+    no = _ordin_pubno(sel["pubNo"])
+    by_no = {i for i, g in enumerate(segs) if g["no"] and g["no"] == no and (g["prom"] is None or g["prom"] == sel["pubDate"])}
+    if by_no:
+        return by_no
+    bare = {i for i, g in enumerate(segs) if g["head"] == "" and g["prom"] is not None and g["prom"] == sel["pubDate"]}
+    if bare:
+        return bare
+    by_date = {i for i, g in enumerate(segs) if g["prom"] is not None and g["prom"] == sel["pubDate"]}
+    return by_date if same_pub == 1 and len(by_date) == 1 else set()
+
+
+def _ordin_refs(text):
+    """문구 속 '제N조' → (본칙 조 [(조, 가지)], 부칙 조 번호 [N]). '제A조부터(에서) 제B조까지'는 A~B로 펼치고,
+    '부칙 제N조'는 본칙 조로 세지 않는다(삼척시 시세 감면 조례 2026-03-27 판 '제4조의 개정규정 및 부칙 제2조는 2026년 3월 31일부터')."""
+    refs, adds, skip = set(), set(), []
+    for m in _ORDIN_RANGE.finditer(text):
+        if _ORDIN_ADDENDA_REF.search(text[max(0, m.start() - 6): m.start()]):
+            adds.update(range(int(m.group(1)), int(m.group(2)) + 1) if int(m.group(1)) <= int(m.group(2)) <= int(m.group(1)) + 50 else ())
+            skip.append((m.start(), m.end()))
+            continue
+        a, b = int(m.group(1)), int(m.group(2))
+        if a <= b <= a + 300:
+            refs.update((n, 0) for n in range(a, b + 1))
+    for m in _ORDIN_ART.finditer(text):
+        if any(x <= m.start() < y for x, y in skip):
+            continue
+        if _ORDIN_ADDENDA_REF.search(text[max(0, m.start() - 6): m.start()]):
+            adds.add(int(m.group(1)))
+            continue
+        refs.add((int(m.group(1)), int(m.group(2) or 0)))
+    return sorted(refs), sorted(adds)
+
+
+def _ordin_circled(ch):
+    o = ord(ch)
+    return o - 0x2460 + 1 if o <= 0x2473 else (o - 0x3251 + 21 if o <= 0x325F else o - 0x32B1 + 36)
+
+
+def _ordin_ranges(text):
+    """'제A조(의a)부터 제B조(의b)까지'(부칙 조 제외) → [((A, a), (B, b))]. 가지 조(제5조의2)는 범위 안이면 대상으로 본다."""
+    out = []
+    for m in _ORDIN_RANGE_BR.finditer(text):
+        if _ORDIN_ADDENDA_REF.search(text[max(0, m.start() - 6): m.start()]):
+            continue
+        lo, hi = (int(m.group(1)), int(m.group(2) or 0)), (int(m.group(3)), int(m.group(4) or 0))
+        if lo <= hi:
+            out.append((lo, hi))
+    return out
+
+
+def _ordin_foreign(text, names=None, laws=False):
+    """'제N조' 인용이 있고 모두 다른 조례·규칙 이름 뒤에 붙었으면 True('고성군계획 조례 제55조제4항'). 법률 조('「지방세특례제한법」 제92조의2에 따른')는
+    이 조례 조의 범위를 설명하는 것일 수 있어 다른 조례로 보지 않는다(2026-12-05 7차 리뷰).
+    '이 조례 제N조'·'같은 조례 제N조'와 이 조례 이름(names, _ordin_norm) 뒤의 조는 이 조례의 조로 본다
+    (일괄개정조례 부칙 '다만, 「가나시 시세 감면 조례」 제4조의 개정규정은 …', 2026-12-05 7차 리뷰)."""
+    ms = [m for m in _ORDIN_ART.finditer(text) if not _ORDIN_ADDENDA_REF.search(text[max(0, m.start() - 6): m.start()])]
+    if not ms:
+        return False
+    for m in ms:
+        ctx = text[max(0, m.start() - 14): m.start()]
+        if not (_ORDIN_LAWNAME if laws else _ORDIN_FOREIGN).search(ctx) or _ORDIN_THIS.search(ctx):
+            return False
+        if names and _ordin_is_named(text, m.start(), names):
+            return False
+    return True
+
+
+def _ordin_is_named(text, pos, names):
+    """text[:pos]가 이 조례 이름(names, _ordin_norm 꼴)으로 끝나는지(낫표·공백 무시). 이름 앞은 문장 시작·공백·「『(, 따위로 끊겨야 한다
+    ('「나가나시 시세 감면 조례」'는 '가나시 시세 감면 조례'가 아님)."""
+    ctx = text[max(0, pos - 120): pos].translate({ord(c): "·" for c in "ㆍ・‧∙"})
+    ctx = re.sub(r"\s*[」』]?\s*$", "", ctx)
+    return any(re.search(r"(?<![^\s「『(,“\"'‘])" + r"\s*".join(re.escape(c) for c in n) + r"$", ctx) for n in names if n)
+
+
+_ORDIN_CHAIN_GAP = re.compile(r"(?:\s|제\s*\d+\s*[항호목]|및|ㆍ|·|,|부터|에서|내지|[~∼～]|같은\s*조례|이\s*조례)*")
+
+
+def _ordin_named(text, names):
+    """이 조례 이름(names) 바로 뒤의 '제N조'와 그에 이어 적은 조('제4조 및 제5조', '제4조부터 제6조까지', '제4조제1항ㆍ제5조', '같은 조례 제5조')
+    → ([(조, 가지)], 범위 [((A, 0), (B, 0))]). 일괄개정조례 부칙이 이 조례를 이름으로 집어 단서를 둔 경우
+    (서울특별시 종로구 구세 감면 조례 2024-05-17 판: '국가유산체제 전환에 따른 서울특별시 종로구 통·반 설치 조례 등 10개 조례 일부개정조례' 부칙
+    '다만, 「서울특별시 종로구 구세 감면 조례」 제3조제1항의 개정 규정은 「서울특별시 국가유산 보존 및 활용에 관한 조례」가 최초 시행된 날부터 시행한다').
+    이어진 조를 놓치면 그 조가 경고 없이 새 문언으로 나가므로(2026-12-05 8차 리뷰) 사슬 전체를 잡는다."""
+    if not names:
+        return [], []
+    out, rng = set(), []
+    for m in _ORDIN_ART.finditer(text):
+        if _ORDIN_ADDENDA_REF.search(text[max(0, m.start() - 6): m.start()]) or not _ordin_is_named(text, m.start(), names):
+            continue
+        out.add((int(m.group(1)), int(m.group(2) or 0)))
+        prev = m
+        for m2 in _ORDIN_ART.finditer(text, m.end()):
+            gap = text[prev.end(): m2.start()]
+            if not _ORDIN_CHAIN_GAP.fullmatch(gap):
+                break
+            a, b = (int(prev.group(1)), int(prev.group(2) or 0)), (int(m2.group(1)), int(m2.group(2) or 0))
+            if re.search(r"부터|에서|내지|[~∼～]", gap) and a < b and b[0] <= a[0] + 300:
+                out.update((n, 0) for n in range(a[0] + 1, b[0]))
+                rng.append((a, b))
+            out.add(b)
+            prev = m2
+    return sorted(out), rng
+
+
+def _ordin_other_refs(text):
+    """법령·다른 조례 이름 바로 뒤의 '제N조'(「지방세특례제한법」 제92조의2, 같은 법 제112조, ○○ 조례 제5조) → {(조, 가지)}.
+    단서에 이런 조가 있으면 그 조는 이 조례의 조가 아니고, 단서가 이 조례의 어느 조인지도 확인하지 못한 것으로 본다(2026-12-05 8차 리뷰)."""
+    out = set()
+    for m in _ORDIN_ART.finditer(text):
+        ctx = text[max(0, m.start() - 14): m.start()]
+        if _ORDIN_LAWNAME.search(ctx) and not _ORDIN_THIS.search(ctx) and not _ORDIN_ADDENDA_REF.search(text[max(0, m.start() - 6): m.start()]):
+            out.add((int(m.group(1)), int(m.group(2) or 0)))
+    return out
+
+
+def _ordin_add_hangs(text, K):
+    """'부칙 제K조제1항 및 제2항'·'제1항ㆍ제2항'·'제1항부터 제3항까지' → {1, 2(, 3)}. 항을 적지 않았으면 빈 집합."""
+    out = set()
+    for m in re.finditer(r"부\s*칙\s*제\s*(\d+)\s*조((?:\s*(?:제\s*\d+\s*항|및|ㆍ|·|,|부터|까지|에서|내지|[~∼～]))+)", text):
+        if int(m.group(1)) != K:
+            continue
+        tail = m.group(2)
+        nums = [(int(x.group(1)), x.end()) for x in re.finditer(r"제\s*(\d+)\s*항", tail)]
+        for i, (n, end) in enumerate(nums):
+            out.add(n)
+            if i + 1 < len(nums) and re.match(r"\s*(?:부터|에서|내지|[~∼～])", tail[end:]) and n <= nums[i + 1][0] <= n + 30:
+                out.update(range(n, nums[i + 1][0] + 1))
+    return out
+
+
+def _ordin_via(body, names):
+    """이 조례를 고친 '다른 조례의 개정' 부칙 → (조 번호 K, 항 번호 H 또는 None). 조각이 다른 조례의 개정 부칙이고 그 '제K조(다른 조례의 개정)'에
+    '<이 조례 이름> 일부를 다음과 같이 개정한다'가 있으면 K, 그 바로 앞 동그라미 숫자(①, '&#x2470;' 같은 문자 참조 포함)가 H. 아니면 None.
+    names = 이 조례 이름들(_ordin_norm)."""
+    if not names:
+        return None
+    body = re.sub(r"&#x([0-9a-fA-F]{2,5});", lambda m: chr(int(m.group(1), 16)), body)
+    arts = list(_ORDIN_OTHER_ART.finditer(body))
+    if not arts:
+        return None
+    for m in _ORDIN_AMEND_THIS.finditer(body):
+        raw = body[max(0, m.start() - 120): m.start()]
+        before = _ordin_norm(re.sub(r"[「」『』]", "", raw))
+        if any(before.endswith(n) for n in names):
+            k = [a for a in arts if a.start() < m.start()]
+            if k:
+                circ = list(_ORDIN_CIRCLED.finditer(raw))
+                tail = _ordin_norm(re.sub(r"[「」『』]", "", raw[circ[-1].end():])) if circ else ""
+                return int(k[-1].group(1)), (_ordin_circled(circ[-1].group()) if circ and tail in names else None)
+    return None
+
+
+def _ordin_items(addenda, nos=None, only_prom=None, own=None, other=None, names=None):
+    """부칙의 '…부터 시행' 문구마다 dict(head, no, prom, own, effective, estimated, now, unknown, targets, sentence).
+    날짜('2021년 1월 1일', '2021. 1. 1.'), '공포 후(공포한 날·공포일부터) N개월(월·년·일)이 경과한(지난) 날', '공포한(하는) 날·공포일',
+    '…부터 YYYY년 M월 D일까지 시행'을 읽는다. 읽지 못한 '부터 시행'(다른 법령 시행일·조건부 등)과 공포일 없는 상대 날짜는 effective=None.
+    한 문장에 시행일이 여럿이면 각각 그 앞의 조를 대상으로 본다. 대상 조가 없으면 조례 전체.
+    own(조각 목록) → 자기 부칙 조각 번호 집합. 그 조각의 문구는 own=True.
+    일괄·타법개정 부칙 조각(머리·앞부분에 '일괄'·'타법', 또는 공포번호가 other(타법개정 판 공포번호 집합)에 있음)의 조 번호는
+    그 개정조례 자신의 조일 수 있어 대상 조로 쓰지 않는다(완주군 군세 감면 조례 제3163호 '다만, 제11조(완주군 공인 조례) 는 공포한 날부터').
+    그런 문구와 부칙 조만 가리키는 문구('부칙 제2조는 …')는 cited=True: 조례 전체 시행일로는 쓰지 않고(_ordin_redate),
+    이 조례의 어느 조인지 모르는 일부 규정으로 다룬다. 대상 조가 그 판에서 실제로 바뀐 조와 맞는지는 _ordin_trust가 본다.
+    다른 조례의 개정 부칙(그 부칙 제K조제H항이 이 조례를 고침, _ordin_via)이면 시행일을 가린다: '부칙 제K조'를 적은 문구가 있으면 그 날,
+    없으면 대상 조 없는 문구(본문 시행일)가 이 조례 전체에 해당하고, 그 조례 본칙 조만 적은 문구는 버린다.
+    '부칙 제K조제N항'처럼 항까지 적었으면 N이 H일 때만 그 날, 다르면 버리고, H를 모르면 cited(해당 여부 미확인)
+    (삼척시 시세 감면 조례 2026-03-27 판: '다만, 제4조의 개정규정 및 부칙 제2조는 2026년 3월 31일부터' → 3월 31일.
+    예산군 세입징수포상금 지급 조례 2022-11-30 판: '다만, 제18조제6호 … 출범하는 날부터'는 그 조례 것 → 본문 2022-12-31)."""
+    out = []
+    segs = _ordin_segments(addenda, nos, only_prom)
+    own_ids = own(segs) if own else set()
+    for idx, seg in enumerate(segs):
+        is_own, prom = idx in own_ids, seg["prom"]
+        lead = re.match(r"\s*[(<〈\[]([^()<>〈〉\[\]]{0,150})[)>〉\]]", seg["body"])
+        first = re.search(r"제\s*1\s*조|이\s*(?:조례|규칙)\s*[은는]", seg["body"][:200])
+        title = seg["body"][: first.start()] if first and first.start() <= 160 else ""  # 맨 글·「」 제목(나주 2185007, 강진 2168147)
+        other_law = (bool(_ORDIN_OTHER_LAW.search(seg.get("raw", "") + " " + seg["head"] + " " + (lead.group(1) if lead else "") + " " + title))
+                     or bool(seg["no"] and seg["no"] in (other or ())))  # 머리·제목 괄호에서만 본다(문장 속 '일괄'은 아님, 정선 2117581)
+        via = _ordin_via(seg["body"], names)
+        mine = []
+        for sent in re.split(r"(?<=다)\.", seg["body"]):
+            sent = _ordin_strip_titles(sent)
+            known = {m.end(): m for m in _ORDIN_WHEN.finditer(sent)}
+            prev = 0
+            for f in _ORDIN_FROM.finditer(sent):
+                m = known.get(f.end())
+                est = now = False
+                if m is None:
+                    eff, start = None, f.start()
+                elif m.group("y"):
+                    eff, start = _ordin_ymd(m.group("y"), m.group("m"), m.group("d")), m.start()
+                elif m.group("y2"):
+                    eff, start = _ordin_ymd(m.group("y2"), m.group("m2"), m.group("d2")), m.start()
+                elif m.group("n"):
+                    eff, est, start = (_ordin_after(prom, int(m.group("n")), m.group("u")) if prom else None), True, m.start()
+                else:
+                    eff, now, start = prom, True, m.start()
+                part = sent[prev:start]
+                refs, adds = _ordin_refs(part)
+                bare = _ORDIN_QUOTED.sub(" ", part)
+                named, named_rng = _ordin_named(bare, names)
+                proviso = bool(_ORDIN_PROVISO.match(part))
+                if refs and not named and proviso and _ordin_foreign(bare, names):
+                    prev = f.end()
+                    continue  # 다른 조례·규칙의 조만 적은 단서(고성군 군세 감면 조례 2024-05-10 판 '다만, 고성군계획 조례 제55조제4항제2호 …')
+                if refs and not named and not proviso and _ordin_foreign(bare, names, laws=True):
+                    refs = []  # 본문 시행 문구 속 다른 법령 조('「지방자치법」 제5조에 따라 … 날부터')는 대상 조가 아님
+                unsure = False
+                if proviso and via is None:
+                    bare_refs = set(_ordin_refs(bare)[0])
+                    if named:
+                        unsure = bool(bare_refs - set(named))  # 이름 뒤 사슬 밖의 조가 더 있으면 미확인으로도 둔다
+                    else:
+                        other = _ordin_other_refs(bare)
+                        if other:
+                            refs, unsure = [t for t in refs if t not in other], True  # 법령·다른 조례의 조는 대상이 아니고 단서 범위도 미확인
+                annex = not refs and not adds and bool(_ORDIN_ANNEX.search(part)) and proviso
+                ranges = _ordin_ranges(part)
+                if via is not None:
+                    K, H = via
+                    hangs = _ordin_add_hangs(part, K)
+                    item_via, cited = K in adds, False
+                    if item_via and hangs and H not in hangs:
+                        item_via, cited = False, H is None  # 다른 항(다른 조례)을 가리키거나, 이 조례가 몇 항인지 모름
+                    if (refs or adds) and not item_via and not cited and not named:
+                        prev = f.end()
+                        continue  # 그 조례 자신의 조·다른 부칙 조
+                    refs, adds = ([], []) if not named else (named, [])
+                else:
+                    item_via = False
+                    cited = unsure or (not named and ((other_law and (bool(refs) or bool(adds))) or (bool(adds) and not refs)))
+                plain = named or not (other_law or via is not None)
+                mine.append(dict(head=seg["head"], no=seg["no"], prom=prom, own=is_own, effective=eff, estimated=est, now=now,
+                                 unknown=eff is None, targets=(named or refs) if plain else [], cited=cited, via=item_via, named=bool(named),
+                                 annex=annex and via is None, ranges=(named_rng if named else ranges) if plain else [], sentence=sent.strip()[:300]))
+                prev = f.end()
+        if via is not None and any(it["via"] for it in mine):
+            mine = [it for it in mine if it["via"] or it["named"]]  # '부칙 제K조'의 시행일이 따로 있으면 본문 시행일은 이 조례에 안 맞음
+        out += mine
+    return out
+
+
+def _ordin_pending_items(items, requested):
+    """기준일 뒤에 시행되는 규정. 시행일을 못 읽은 문구(effective None)는 그 판 자신의 부칙(own)일 때만 넣는다."""
+    out = []
+    for it in items:
+        if it["effective"] is None:
+            if not it["own"]:
+                continue
+        elif it["effective"] <= requested:
+            continue
+        out.append(dict(amendment=it["head"], promulgated=it["prom"], effective=it["effective"], estimated=it["estimated"],
+                        articles=[_jo_label(*t) for t in it["targets"]] or [_ORDIN_CITED_LABEL if it.get("cited") else "별표·별지·서식" if it.get("annex") else "조례 전체"],
+                        _targets=it["targets"], _cited=it.get("cited", False), _changed=it.get("_changed"), _annex=it.get("annex", False),
+                        _ranges=it.get("ranges", []), sentence=it["sentence"]))
+    return out
+
+
+def _ordin_pending(addenda, requested, nos=None, own=None):
+    """부칙에서 기준일(requested) 뒤에 시행되는 규정. own = 조각 목록 → 판 자신의 부칙 조각 번호 집합(없으면 없음)."""
+    return _ordin_pending_items(_ordin_items(addenda, nos, None, own), requested)
+
+
+def _ordin_late_whole(items, requested):
+    """판 자신의 부칙(own)이 조례 전체를 기준일 뒤에 시행하면 그 날(그 판을 건너뛸 근거), 아니면 None.
+    자신의 부칙 문구가 하나라도 기준일까지 시행됐거나(공포한 날 포함) 시행일을 못 읽었으면 None(건너뛰지 않고 경고로 다룬다).
+    2026-12-04 재리뷰: 장수군 군세 감면 조례 2023-12-01 판은 '공포한 날부터 시행. 단, "전라북도"를 … 하는 개정 규정은 2024년 1월 18일부터'."""
+    own = [it for it in items if it["own"] and not it.get("annex")]
+    if not own or any(it["effective"] is None or it["effective"] <= requested for it in own):
+        return None
+    whole = sorted(it["effective"] for it in own if not it["targets"])
+    return whole[0] if whole else None
+
+
+def _ordin_body(sel, refresh=False):
+    """선택한 판의 본문 → (기본정보, [(조번호, 조 단위)], 부칙 전문, 호출 URL, 조 번호 어긋난 수).
+    판 식별자가 어긋나거나 형식을 모르는 단위가 있으면 실패."""
+    data, url = _get("lawService.do", dict(target="ordin", MST=sel["mst"]), TTL_FIXED_BODY, refresh, valid=_has_ordin_body)
+    svc = _ordin_checked(data, _has_ordin_body, "자치법규 본문")["LawService"]
+    basic = svc["자치법규기본정보"]
+    expected = {"자치법규ID": sel["ordinId"], "자치법규일련번호": sel["mst"], "시행일자": sel.get("apiEfYd", sel["efYd"]), "공포일자": sel["pubDate"]}
+    bad = [k for k, v in expected.items() if str(basic.get(k, "")) != str(v)]
+    if bad:
+        raise LookupError(f"본문의 {', '.join(bad)}가 선택한 판과 다름(일련번호 {sel['mst']}); 대체하지 않음")
+    container = svc.get("조문")
+    units = [u for u in _aslist(container.get("조") if isinstance(container, dict) else container)
+             if not (isinstance(u, str) and not u.strip())]  # 조문이 빈 문자열인 판(금천구 866201 등) → 아래에서 '조문 없음'
+    arts, mism = [], 0
+    for u in units:
+        flag = u.get("조문여부") if isinstance(u, dict) else None
+        if flag in ("N", "전문"):
+            head = _ordin_text(u.get("조내용"))
+            if not (_ORDIN_HEADING.match(head) or (len(head) <= 20 and not _ORDIN_BODY_NO.match(head))):  # '제2장 감면'·'보 칙'
+                raise LookupError(f"조문이 아닌 단위가 장·절 제목 형식이 아님(일련번호 {sel['mst']}): {head[:60]}")
+            continue
+        if flag not in ("Y", "조문"):
+            raise LookupError(f"조문 단위 형식 미확인(일련번호 {sel['mst']}); 일부를 버리고 진행하지 않음")
+        no, off = _ordin_unit_no(u)
+        if no is None or no[0] < 1:
+            raise LookupError(f"조문 번호 미확보(일련번호 {sel['mst']}): {str(u.get('조문번호'))[:40]}")
+        mism += off
+        arts.append((no, u))
+    addenda = _ordin_text([x.get("부칙내용") if isinstance(x, dict) else x for x in _aslist(svc.get("부칙"))])
+    return basic, arts, addenda, url, mism
+
+
+def _ordin_read(sel, pool, nos, refresh=False):
+    """판 본문과 부칙 문구(자기 부칙 표시), 자기 부칙 조각이 있는지."""
+    basic, arts, addenda, url, mism = _ordin_body(sel, refresh)
+    only = sel["pubDate"] if sel["change"] in ("제정", "전부개정") else None
+    # 같은 날 공포된 판 수는 공포번호로 센다(송파구 구세 감면 조례 2011-12-30: 공포번호 '1118'·'1,118' 두 판이 같은 개정)
+    same_pub = len({_ordin_pubno(v["pubNo"]) or v["mst"] for v in pool if v["ordinId"] == sel["ordinId"] and v["pubDate"] == sel["pubDate"]})
+    own = lambda segs: _ordin_own(segs, sel, same_pub)
+    segs = _ordin_segments(addenda, nos, only)
+    own_ids = own(segs)
+    other = {_ordin_pubno(v["pubNo"]) for v in pool if v["ordinId"] == sel["ordinId"] and _ORDIN_OTHER_LAW.search(str(v["change"]))}
+    names = {_ordin_norm(v["name"]) for v in pool if v["ordinId"] == sel["ordinId"]} | {_ordin_norm(basic.get("자치법규명"))}
+    return dict(sel=sel, basic=basic, arts=arts, addenda=addenda, url=url, mism=mism, items=_ordin_items(addenda, nos, only, own, other, names),
+                own_found=bool(own_ids), expiries=_ordin_expiries([g for i, g in enumerate(segs) if i in own_ids]))
+
+
+def _ordin_pred(v, pool):
+    """같은 ID에서 공포일·일련번호가 바로 앞인 판(폐지 판 제외)."""
+    c = [w for w in pool if w["ordinId"] == v["ordinId"] and w["mst"] != v["mst"] and w["change"] not in _ORDIN_REPEAL and w["pubDate"]
+         and (w["pubDate"], w["mst"]) < (v["pubDate"], v["mst"])]
+    return max(c, key=lambda w: (w["pubDate"], w["mst"]), default=None)
+
+
+def _ordin_artkeys(arts):
+    def key(t):
+        t = re.sub(r"<img[^>]*>|https?://\S+|flSeq=\d+|alt=\"[^\"]*\"", "", t)  # 이미지 주소만 바뀐 조(세종 1759567 제7조)
+        return re.sub(r"[\s·ㆍ・]", "", _ORDIN_ANNOT.sub("", t))
+    return {no: key(_ordin_text(u.get("조내용"))) for no, u in arts}
+
+
+def _ordin_changed(v, arts, pool, refresh=False):
+    """판 v에서 실제로 바뀐 조(직전 판과 조내용 비교, 공백·<개정 …> 표시 무시, 추가·삭제 포함). 제정·전부개정은 모든 조.
+    직전 판이 없거나 못 읽으면(네트워크 오류 포함) None. 일부개정인데 5조 이상이면서 60% 넘게 다르면 표기 차이일 수 있어 None.
+    바뀐 조가 하나도 없으면 빈 집합(자기 부칙을 못 찾은 뒤 판 경고에서는 '안 바뀜'). 대상 조·미확인 문구를 믿을지 볼 때는 _ordin_trust가 비교 불가로 본다.
+    2026-12-05 실측: 구리시 시세감면 조례 1924089 → 제4조만, 삼척시 시세 감면 조례 2117095 → 제8조만(둘 다 다른 조례의 일괄개정, 법제처 구분은 '일부개정')."""
+    if v["change"] in ("제정", "전부개정"):
+        return {no for no, _ in arts}
+    p = _ordin_pred(v, pool)
+    if p is None:
+        return None
+    try:
+        a, b = _ordin_artkeys(arts), _ordin_artkeys(_ordin_body(p, refresh)[1])
+    except (LookupError, RuntimeError, OSError):
+        return None
+    ch = {k for k in set(a) | set(b) if a.get(k) != b.get(k)}
+    return None if len(ch) >= 5 and len(ch) > 0.6 * len(set(a) | set(b)) else ch
+
+
+def _ordin_trust(items, changed, group):
+    """group에 드는 문구 중 대상 조가 있는 것이 모두 changed(그 판에서 실제로 바뀐 조) 안에 들면 믿는다(True).
+    하나라도 벗어나거나 changed를 모르면 그 문구들의 대상 조를 버리고 cited로 바꾼다. cited 문구에는 _changed를 달아
+    요청한 조가 그 판에서 바뀐 조일 때만 관련으로 본다(_ordin_relevant)."""
+    tg = [it for it in items if group(it) and it["targets"]]
+    if changed is not None and not changed and any(group(it) and (it["targets"] or it["cited"]) for it in items):
+        changed = None  # 단서가 있는데 직전 판과 본문이 같음: 데이터 이상일 수 있어 비교 불가
+    bad = changed is None or any(t not in changed for it in tg for t in it["targets"])
+    if not bad:
+        for it in tg:
+            it["targets"] = sorted(set(it["targets"]) | {c for c in changed for lo, hi in it.get("ranges", []) if lo <= c <= hi})
+    for it in items:
+        if group(it):
+            if bad and it["targets"]:
+                it["targets"], it["cited"] = [], True
+            if it["cited"]:
+                it["_changed"] = changed
+    return not bad
+
+
+def _ordin_relevant(it, target):
+    """문구(또는 대기 규정)가 요청한 조(target, 목차면 None)에 관련되는지."""
+    if target is None:
+        return True
+    if it.get("annex", it.get("_annex")):
+        return False  # 별표·별지·서식만 적은 단서는 조 문언과 무관
+    if it.get("cited", it.get("_cited")):
+        ch = it.get("_changed")
+        return ch is None or target in ch
+    tg = it["targets"] if "targets" in it else it["_targets"]
+    rg = it.get("ranges", it.get("_ranges")) or []
+    return not tg or target in tg or any(lo <= target <= hi for lo, hi in rg)
+
+
+def _ordin_expiries(segs):
+    """조각들의 '…까지 효력을 가진다·적용한다·유효하다·시행한다'(유효기간·적용시한) → [dict(date, targets, sentence)].
+    누적 부칙 전체에 쓰면 옛 시한이 남아 있어 현행 판도 대부분 '끝남'으로 보인다(현행 감면 조례 160판 중 66판) → 판 자신의 부칙에만 쓴다."""
+    out = []
+    for g in segs:
+        for sent in re.split(r"(?<=다)\.", g["body"]):
+            sent, prev = _ordin_strip_titles(sent), 0
+            for m in _ORDIN_EXPIRE.finditer(sent):
+                d = _ordin_ymd(*m.groups())
+                refs, adds = _ordin_refs(sent[prev:m.start()])
+                if d and not (adds and not refs):
+                    out.append(dict(date=d, targets=refs, sentence=sent.strip()[:300]))
+                prev = m.end()
+    return out
+
+
+def _ordin_pick(pool, requested, nos, refresh=False):
+    """기준일 판. _ordin_select로 고른 뒤 그 판 자신의 부칙이 조례 전체를 기준일 뒤에 시행하면(법제처 시행일자가 공포일로 적힌 경우)
+    그 판을 건너뛰고 다시 고른다(5번까지). → _ordin_read 결과 + same_day·skipped."""
+    skipped = []
+    while True:
+        try:
+            sel, same_day = _ordin_select([v for v in pool if v["mst"] not in {s["mst"] for s in skipped}], requested)
+        except LookupError as e:
+            if skipped:
+                raise LookupError(f"{e}. 부칙상 기준일에 아직 시행 전이라 건너뛴 판: "
+                                  + ", ".join(f"{s['mst']}(부칙 시행 {s['addendaEfYd']})" for s in skipped)) from None
+            raise
+        r = _ordin_read(sel, pool, nos, refresh)
+        late = _ordin_late_whole(r["items"], requested)
+        if late and len(skipped) < 5:
+            skipped.append(dict(mst=sel["mst"], efYd=sel["efYd"], addendaEfYd=late, link=_ordin_link(sel["mst"]), _items=r["items"]))
+            continue
+        return dict(r, same_day=same_day, skipped=skipped)
+
+
+def _ordin_redate(pool, requested, nos, refresh=False):
+    """공포일 ≤ 기준일 < 법제처 시행일자(99991231 포함)인 판은 그 판 자신의 부칙을 읽는다(늦게 공포된 판부터).
+    - 대상 조 없는 시행 문구 중 가장 이른 날(조례 전체 시행일)이 법제처 시행일자와 다르면 그 날을 efYd로 쓴다. 기준일까지면 그 판이 기준일 판이 된다
+      (인천광역시 중구 구세 감면 조례 2023-12-26 판: 법제처 시행일자 2024-01-01, 부칙 '공포한 날부터 시행. 다만, 제4조 및 제6조의 개정규정은 2024년 1월 1일부터').
+    - 단, 그 판 자신의 부칙에 이 조례의 어느 조인지 모르는 단서(cited)가 있고 본문 시행일이 법제처 시행일자보다 이르면 앞당기지 않는다.
+      일괄개정조례 부칙은 이 조례를 고친 조가 단서 범위에 드는지 본문에 안 실린다. 법제처는 조례마다 시행일자를 따로 적는다
+      (2026-12-05 6차 리뷰, 원문 대조 3건: 구리시 시세감면 조례 2024-05-03 판은 '29개 조례' 일괄개정조례 제6조로 고쳐져 단서 '제1조부터 제6조까지 … 2024년 5월 17일'에 들고
+      법제처 시행일자 2024-05-17이 맞음. 부산진구 구세 감면 조례 2024-04-30 판은 일괄개정조례 제2조, 단서 '제2조의 개정규정은 2024년 5월 31일', 법제처 2024-05-31.
+      경기도 도세 조례 2022-10-31 판은 일괄정비조례 제16조, 단서 '제16조의 개정규정은 2023년 1월 1일', 법제처 2023-01-01).
+      이때 본문 시행일이 기준일까지면 그 판에서 바뀐 조에만 '본문 시행일부터 시행 중일 수 있음' 경고(early, main)를 준다.
+    - 99991231인데 조례 전체 시행일을 못 읽으면 실패(2026-12-04 실측: 충청남도 도세 감면 조례 2007-03-30 판 1035998은 부칙이 비어 있음).
+    - 여전히 기준일 뒤인데 대상 조가 있는 문구가 기준일까지 시행됐으면 early로 돌려준다
+      (세종특별자치시 시세 감면 조례 2022-12-20 판: 시행일자 2023-01-01, '다만, 제3조 … 개정규정은 공포한 날부터 시행').
+      자기 부칙을 못 찾은 판도 early(unknown)로 돌려준다(먼저 시행된 조가 있는지 확인 못 함).
+    - 대상 조 문구가 있으면 그 판에서 실제로 바뀐 조와 맞는지 본다(_ordin_trust). 안 맞으면 cited로 바뀌어 조례 전체 시행일 계산에서 빠진다.
+    그 뒤에 공포된 판이 기준일까지 시행됐으면 읽지 않는다(그 판 본문·부칙에 이 개정이 들어 있다).
+    → (판 목록, 알림, early [dict(v, items, arts, url)], 읽은 판 [dict(v, items)])"""
+    cand = lambda v: bool(v["pubDate"]) and v["pubDate"] <= requested < v["efYd"]
+    out, notes, early, reads = [v for v in pool if not cand(v)], [], [], []
+    for v in sorted((v for v in pool if cand(v)), key=lambda v: (v["pubDate"], v["mst"]), reverse=True):
+        if any(w["ordinId"] == v["ordinId"] and w["efYd"] != "99991231" and v["pubDate"] < w["pubDate"] and w["efYd"] <= requested for w in out):
+            out.append(v)
+            continue
+        r = _ordin_read(v, pool, nos, refresh)
+        own = [it for it in r["items"] if it["own"]]
+        changed = "미계산"
+        if any(it["targets"] or it["cited"] for it in own) or not r["own_found"]:
+            changed = _ordin_changed(v, r["arts"], pool, refresh)
+            _ordin_trust(r["items"], changed, lambda it: it["own"])
+            if changed is not None and not changed and any(it["targets"] or it["cited"] for it in own):
+                changed = None
+        whole = sorted(it["effective"] for it in own if not it["targets"] and not it["cited"] and not it.get("annex") and it["effective"])
+        if v["efYd"] == "99991231" and not whole:
+            raise LookupError(f"시행일자 미상(99991231) 판(일련번호 {v['mst']}, 공포 {v['pubDate']})의 시행일을 부칙에서 찾지 못해 판을 고르지 않음: {_ordin_link(v['mst'])}")
+        nv = v
+        amb = [it for it in own if it["cited"]]
+        hold = bool(whole and amb and v["efYd"] != "99991231" and whole[0] < v["efYd"])
+        if hold:
+            notes.append(f"일련번호 {v['mst']}(공포 {v['pubDate']}) 판 부칙의 본문 시행일은 {whole[0]}이지만, 단서"
+                         f"({', '.join(sorted({it['effective'] or '날짜 미상' for it in amb}))})가 이 조례의 어느 조인지 확인하지 못해(일괄개정조례 부칙일 수 있음) "
+                         f"법제처 시행일자 {v['efYd']}를 따름")
+        elif whole and whole[0] != v["efYd"]:
+            nv = dict(v, efYd=whole[0], apiEfYd=v["efYd"])
+            notes.append(f"일련번호 {v['mst']}(공포 {v['pubDate']})는 법제처 시행일자가 {v['efYd']}이지만 그 판 부칙 본문(단서 밖 조항)이 {whole[0]}부터 시행이라 그 날을 판 시행일로 봄"
+                         + ("(단서 조항은 따로 경고)" if any(_ORDIN_PROVISO.match(it["sentence"]) for it in own) else ""))
+        out.append(nv)
+        reads.append(dict(v=nv, items=r["items"]))
+        if nv["efYd"] > requested:
+            hits = [it for it in own if (it["targets"] or it["cited"]) and it["effective"] and it["effective"] <= requested]
+            if hold and whole[0] <= requested:
+                hits += [dict(it, cited=True, main=True, _changed=changed) for it in own
+                         if not it["targets"] and not it["cited"] and not it.get("annex") and it["effective"] and it["effective"] <= requested]
+            if hits or not r["own_found"]:
+                early.append(dict(v=nv, items=hits, arts=r["arts"], url=r["url"], unknown=not r["own_found"], changed=changed))
+    return out, notes, early, reads
+
+
+def ordin_article(name, jo=None, efYd=None, ordinId=None, refresh=False):
+    """조례·규칙의 기준일 판 조문. jo를 생략하면 그 판의 목차(조 번호·제목)만 준다. efYd를 생략하면 오늘.
+    같은 이름 조례가 둘 이상 시행 중이면 ordinId로 고른다(ordin_versions의 ids·others에 있는 ID)."""
+    requested = _efyd(efYd) if efYd not in (None, "") else time.strftime("%Y%m%d")
+    datetime.strptime(requested, "%Y%m%d")
+    want = _jo(jo) if jo not in (None, "") else None
+    groups, matched, _ = _ordin_groups(name, refresh)
+    if ordinId not in (None, ""):
+        oid = str(ordinId).strip()
+        if oid not in groups:
+            raise LookupError(f"'{name}' 검색 결과에 ordinId {oid} 없음. 있는 ID: {', '.join(list(groups)[:20])}")
+        pool = groups[oid]
+    else:
+        pool = [v for k in matched for v in groups[k]]
+    nos = {_ordin_pubno(v["pubNo"]): v["pubDate"] for v in pool if _ordin_pubno(v["pubNo"])}
+    pool, efyd_notes, early, reads = _ordin_redate(pool, requested, nos, refresh)
+    try:
+        r = _ordin_pick(pool, requested, nos, refresh)
+    except LookupError as e:
+        msg = str(e)
+        others = [k for k in groups if k not in matched] if ordinId in (None, "") else []
+        if others and "이전에 시행된 판 없음" in msg:
+            msg += ". 같이 검색된 이름·ID가 다른 조례: " + "; ".join(
+                f"'{s['names'][-1]}'(ordinId {s['ordinId']}, {s['first_efYd']}~{s['last_efYd']} {s['last_change']})"
+                for s in (_ordin_summary(k, groups[k]) for k in others[:5])) + ". 옛 조례면 그 이름이나 ordinId로 다시 조회"
+        raise LookupError(msg) from None
+    sel, basic, arts, addenda, url, skipped = r["sel"], r["basic"], r["arts"], r["addenda"], r["url"], r["skipped"]
+    if not arts:
+        raise LookupError(f"{basic.get('자치법규명')} {sel['efYd']} 시행판: 법제처 본문의 조문 필드가 비어 있음(첨부파일로만 올라온 옛 판일 수 있음). "
+                          f"법제처 화면에서 확인: {_ordin_link(sel['mst'])}")
+    warnings = list(efyd_notes)
+    if not r["own_found"]:
+        warnings.append(f"법제처 본문의 부칙에서 이 판(공포 {sel['pubDate']}, 제{sel['pubNo']}호) 자신의 부칙을 찾지 못함(부칙 누락·머리 형식 미확인). "
+                        "이 판의 시행일 단서를 확인하지 못했으니 link의 법제처 화면에서 부칙 확인")
+    for s in skipped:
+        warnings.append(f"일련번호 {s['mst']} 판은 법제처 시행일자가 {s['efYd']}이지만 그 판 부칙상 조례 전체가 {s['addendaEfYd']}부터 시행이라 건너뛰고 그 전 판을 골랐음")
+    if r["mism"]:
+        warnings.append(f"원천 조문번호 필드와 본문 머리 번호가 다른 조 {r['mism']}개: 본문 머리('제N조') 번호로 찾음")
+    counts = {}
+    for no, _ in arts:
+        counts[no] = counts.get(no, 0) + 1
+    dup = [_jo_label(*k) for k, c in counts.items() if c > 1]
+    if dup:
+        warnings.append("원천 본문에 같은 조 번호가 여러 번 나옴: " + ", ".join(dup) + ". 해당 조는 모두 반환")
+    # 대기 중인 대상 조 문구는 그 문구를 낸 판에서 실제로 바뀐 조와 맞는지 본다(자기 부칙: 이 판, 옛 부칙: 그날 공포된 판, 3개까지)
+    raw = [it for it in r["items"] if (it["effective"] is None and it["own"]) or (it["effective"] and it["effective"] > requested)]
+    sel_changed = "미계산"
+    if any(it["own"] and (it["targets"] or it["cited"]) for it in raw) or any(x["targets"] and x["date"] < requested for x in r["expiries"]):
+        sel_changed = _ordin_changed(sel, arts, pool, refresh)
+        if sel_changed is not None and not sel_changed:
+            sel_changed = None
+        sel_trusted = _ordin_trust(r["items"], sel_changed, lambda it: it["own"])
+        for x in r["expiries"]:
+            if x["targets"] and (not sel_trusted or sel_changed is None or any(t not in sel_changed for t in x["targets"])):
+                x["targets"], x["cited"], x["_changed"] = [], True, sel_changed
+    for i, h in enumerate(sorted({it["head"] for it in raw if not it["own"] and it["targets"]})):
+        its = [it for it in r["items"] if it["head"] == h and not it["own"]]
+        x = next((v for v in pool if v["ordinId"] == sel["ordinId"] and v["pubDate"] == its[0]["prom"]
+                  and (not its[0]["no"] or _ordin_pubno(v["pubNo"]) == its[0]["no"])), None) if i < 3 else None
+        changed = None
+        if x is not None:
+            try:
+                changed = _ordin_changed(x, _ordin_body(x, refresh)[1], pool, refresh)
+            except (LookupError, RuntimeError, OSError):
+                changed = None
+        _ordin_trust(r["items"], changed, lambda it, h=h: it["head"] == h and not it["own"])
+    pending = _ordin_pending_items(r["items"], requested)
+    note = (f"시행 {sel['efYd']} 판(일련번호 {sel['mst']}, {sel['change']}); 요청 기준일 {requested}. 부칙의 시행일 문구(날짜·공포 후 N개월·공포한 날)로 "
+            "늦게 시행되는 규정을 찾아 경고한다. 적용례·경과조치와 다른(새) 조례 부칙의 소급 적용은 addenda와 법제처 화면에서 직접 확인")
+    if r["same_day"] > 1:
+        note += f"; 같은 시행일 {r['same_day']}판 중 공포일·일련번호 최신 선택"
+    out = dict(name=name, ordinName=basic.get("자치법규명"), org=basic.get("지자체기관명"), ordinId=sel["ordinId"],
+               mst=sel["mst"], efYd=sel["efYd"], requestedDate=requested, pubDate=basic.get("공포일자"),
+               pubNo=basic.get("공포번호"), change=sel["change"], version=note, retrieval_view="ordinance_version_body",
+               source_metadata_matched=True, in_force_text_verified=True, legal_application_verified=False,
+               history_coverage_verified=False, successor_followed=False, link=_ordin_link(sel["mst"]), source=url)
+    if skipped:
+        out["skipped_versions"] = [{k: v for k, v in s.items() if not k.startswith("_")} for s in skipped]
+    # 건너뛴 판의 부칙에, 고른 판 뒤에 공포돼 기준일까지 시행된 다른 개정이 있으면 고른 판 문언에 빠져 있다(법제처 연혁 누락).
+    # 2026-12-04 실측: 송파구 구세 감면 조례 2011-12-31 → 2011-01-01 판, 건너뛴 2011-12-30 판 부칙에 2011.12.12 개정(공포한 날 시행)이 있는데 그 판은 연혁에 없음.
+    gap_early = False
+    # 뒤 판(건너뛴 판·바로잡기에서 읽은 판·고른 판 바로 다음 판)의 누적 부칙에, 고른 판 뒤에 공포되고 기준일까지 시행된 개정이 있는데
+    # 그날 공포된 판이 연혁에 없으면 연혁 누락(성주군 군세 감면 조례: 부칙 '제2502호, 2023. 12. 11.'(공포한 날 시행) 판이 법제처 연혁에 없음)
+    same = [v for v in pool if v["ordinId"] == sel["ordinId"]]
+    listed = {v["pubDate"] for v in same}
+    later = [s["_items"] for s in skipped] + [x["items"] for x in reads if x["v"]["ordinId"] == sel["ordinId"] and x["v"]["pubDate"] > sel["pubDate"]]
+    seen = {s["mst"] for s in skipped} | {x["v"]["mst"] for x in reads}
+    nxt = min((v for v in same if v["pubDate"] and v["pubDate"] > sel["pubDate"] and v["change"] not in _ORDIN_REPEAL), key=lambda v: (v["pubDate"], v["mst"]), default=None)
+    if nxt is not None and nxt["mst"] not in seen:
+        try:
+            later.append(_ordin_read(nxt, pool, nos, refresh)["items"])
+        except (LookupError, RuntimeError, OSError) as e:
+            gap_early = True
+            warnings.append(f"연혁 누락 확인용으로 다음 판(일련번호 {nxt['mst']}, 공포 {nxt['pubDate']}) 부칙을 읽지 못함: {str(e)[:120]}")
+    gap = sorted({it["head"] for items in later for it in items if not it["own"] and it["prom"] and it["prom"] > sel["pubDate"] and it["prom"] not in listed
+                  and it["effective"] and sel["efYd"] < it["effective"] <= requested})
+    if sel["pubDate"] and sel["pubDate"] > requested:
+        gap_early = True
+        warnings.append(f"이 판은 기준일 뒤({sel['pubDate']})에 공포돼 {sel['efYd']}부터로 소급 시행됨. 기준일 당시 공포돼 있던 문언은 앞 판이니 소급 적용 여부를 확인")
+    hit = pending
+    target = None
+    if want is None:
+        out.update(jo=None, article_count=len(arts), toc=[dict(label=_jo_label(*no), title=u.get("조제목")) for no, u in arts])
+    else:
+        target = (int(want[:4]), int(want[4:]))
+        hits = [u for no, u in arts if no == target]
+        if not hits:
+            raise LookupError(f"{basic.get('자치법규명')} {sel['efYd']} 시행판에 {_jo_label(*target)} 없음(조 {len(arts)}개). jo 없이 불러 목차 확인")
+        out.update(jo=_jo_label(*target), articles=[dict(label=_jo_label(*target), title=u.get("조제목"), text=_ordin_text(u.get("조내용")),
+                                                        image_links=_image_links(u), image_visual_check_performed=False) for u in hits])
+        hit = [p for p in pending if _ordin_relevant(p, target)]
+    for p in hit:
+        when = p["effective"] or "날짜 계산 불가"
+        warnings.append(f"부칙({p['amendment'] or '머리 없음'})에서 {', '.join(p['articles'])} 규정은 {when}부터 시행{'(공포일로 계산한 추정)' if p['estimated'] else ''}. "
+                        f"기준일 {requested}에는 이 판 문언이 아직 시행 전일 수 있음: \"{p['sentence'][:160]}\"")
+    for e in early:
+        v = e["v"]
+        if v["ordinId"] != sel["ordinId"] or v["pubDate"] <= sel["pubDate"]:
+            continue
+        rel = [it for it in e["items"] if _ordin_relevant(it, target)]
+        unk = e["unknown"] and (target is None or e["changed"] in (None, "미계산") or target in e["changed"])
+        if unk:
+            warnings.append(f"뒤에 공포된 판(일련번호 {v['mst']}, 공포 {v['pubDate']}, 법제처 시행일자 {v.get('apiEfYd', v['efYd'])})의 자기 부칙을 법제처 본문에서 찾지 못해 "
+                            f"기준일 {requested}까지 먼저 시행된 규정이 있는지 확인하지 못함. link의 법제처 화면에서 그 판 부칙 확인")
+        for it in rel:
+            if it.get("main"):
+                warnings.append(f"뒤에 공포된 판(일련번호 {v['mst']}, 공포 {v['pubDate']}, 법제처 시행일자 {v['efYd']})의 부칙 본문 시행일은 {it['effective']}. "
+                                f"단서가 이 조례에 해당하지 않으면 그 판에서 바뀐 이 조는 기준일 {requested}에 이미 뒤에 공포된 판 문언(later_article)으로 시행 중: \"{it['sentence'][:160]}\"")
+                continue
+            warnings.append(f"뒤에 공포된 판(일련번호 {v['mst']}, 공포 {v['pubDate']}, 법제처 시행일자 {v.get('apiEfYd', v['efYd'])})의 부칙상 "
+                            f"{', '.join(_jo_label(*t) for t in it['targets']) or _ORDIN_CITED_LABEL} 규정은 {it['effective']}부터 시행돼 기준일 {requested}에 이미 시행 중. "
+                            f"이 판 문언과 다를 수 있음: \"{it['sentence'][:160]}\"")
+        if rel or unk:
+            gap_early = True
+            if want is not None and "later_article" not in out:
+                lhits = [u for no, u in e["arts"] if no == target]
+                out["later_article"] = dict(efYd=v.get("apiEfYd", v["efYd"]), mst=v["mst"], pubDate=v["pubDate"], link=_ordin_link(v["mst"]), source=e["url"],
+                                            text=_ordin_text(lhits[0].get("조내용")) if lhits else None,
+                                            note=("부칙상 기준일까지 먼저 시행된 뒤에 공포된 판의 같은 조. 부칙에 적힌 항·호 단위로 이 판 문언과 합쳐 읽을 것"
+                                                  if rel and all(it["targets"] for it in rel) else
+                                                  "뒤에 공포된 판의 같은 조(그 판에서 바뀐 조). 그 판 부칙의 어느 시행일이 이 조에 해당하는지 확인하지 못했으니 법제처 화면에서 확인")
+                                                 + ("" if lhits else ". 뒤에 공포된 판에 이 조가 없음(삭제·이동일 수 있음)"))
+    for x in r["expiries"]:
+        if x["date"] < requested and _ordin_relevant(x, target):
+            gap_early = True
+            warnings.append(f"이 판 부칙상 {', '.join(_jo_label(*t) for t in x['targets']) or (_ORDIN_CITED_LABEL if x.get('cited') else '조례 전체')} 규정은 {x['date']}까지 효력(적용): "
+                            f"기준일 {requested}에는 효력이 끝났을 수 있음: \"{x['sentence'][:160]}\"")
+    if gap:
+        warnings.append(f"뒤에 공포된 판의 누적 부칙에 기준일까지 시행된 다른 개정({'; '.join(gap)})이 있는데 고른 {sel['efYd']} 판 문언에는 들어 있지 않음"
+                        "(법제처 연혁에 그 판이 빠졌을 수 있음). link의 법제처 화면 연혁에서 확인")
+    if hit or not r["own_found"] or gap or gap_early:
+        out["in_force_text_verified"] = False
+    if hit and want is not None:
+        proms = sorted(p["promulgated"] for p in hit if p["promulgated"])
+        if proms:
+            before = (datetime.strptime(proms[0], "%Y%m%d") - timedelta(days=1)).strftime("%Y%m%d")
+            try:
+                pr = _ordin_pick([v for v in pool if v["ordinId"] == sel["ordinId"]], before, nos, refresh)
+                phits = [u for no, u in pr["arts"] if no == target]
+                pnote = f"늦게 시행되는 개정({proms[0]} 공포) 전 판의 같은 조" + ("" if phits else ". 이 판에는 이 조가 없음(신설 조문일 수 있음)")
+                if pr["skipped"]:
+                    pnote += ". 부칙상 시행 전이라 건너뛴 판: " + ", ".join(s["mst"] for s in pr["skipped"])
+                out["prior_article"] = dict(efYd=pr["sel"]["efYd"], mst=pr["sel"]["mst"], link=_ordin_link(pr["sel"]["mst"]), source=pr["url"],
+                                            text=_ordin_text(phits[0].get("조내용")) if phits else None, note=pnote)
+            except (LookupError, RuntimeError, OSError) as e:
+                out["prior_article"] = dict(text=None, note=f"개정 전 판을 못 열었음: {e}")
+        if (out.get("prior_article") or {}).get("text") and all(p["_cited"] for p in hit):
+            warnings.append("부칙 단서가 이 조례의 어느 조인지 확인하지 못해 기준일 문언이 개정 전 판(prior_article)인지 이 판인지 정하지 못함. "
+                            "단서의 조·항 번호는 다른 조례(일괄개정조례)의 것일 수 있으니 link의 법제처 화면에서 확인")
+        elif (out.get("prior_article") or {}).get("text"):
+            warnings.append("기준일에 시행 중인 문언은 개정 전 판(prior_article)과 이 판을 부칙에 적힌 항·호 단위로 합쳐 읽어야 함")
+        elif str((out.get("prior_article") or {}).get("note", "")).startswith("개정 전 판을 못 열었음"):
+            warnings.append("개정 전 문언을 자동으로 받지 못했음(개정 전 판을 법제처에서 읽지 못함, prior_article.note 참고). link의 법제처 화면 연혁에서 확인")
+        else:
+            warnings.append("개정 전 문언을 자동으로 받지 못했음(늦게 시행되는 개정의 공포일을 모르거나 그 전 판이 없음). link의 법제처 화면 연혁에서 확인")
+    out["pending_provisions"] = [{k: v for k, v in p.items() if not k.startswith("_")} for p in pending]
+    cut = len(addenda) > _ORDIN_ADDENDA_MAX
+    out["addenda"] = dict(text=addenda[-_ORDIN_ADDENDA_MAX:] if cut else addenda, chars=len(addenda), truncated=cut,
+                          note=f"이 판 본문에 실린 부칙(마지막 전부개정 이후 누적). {_ORDIN_ADDENDA_MAX:,}자를 넘으면 앞쪽 옛 부칙을 자르고 "
+                               "뒤쪽(이 판 자신의 부칙 포함)을 남김. 잘렸으면 link에서 전문 확인")
+    if warnings:
+        out["warnings"] = warnings
+    return out
+
+
+def _catch(fn, *a, **k):
+    try:
+        fn(*a, **k)
+    except Exception as e:  # noqa: BLE001 단위검사용
+        return str(e)
+    return ""
+
+
+def _ordin_unit_select():
+    V = lambda mst, oid, ef, ch, pub=None: dict(mst=mst, ordinId=oid, name="가 조례", org="가시", kind="", efYd=ef, pubDate=pub or ef, pubNo="1", change=ch)
+    vs = [V("1", "A", "20100101", "제정"), V("2", "A", "20200101", "일부개정"), V("3", "A", "20260701", "폐지"), V("4", "B", "20260701", "제정")]
+    same = [V("5", "C", "20200101", "일부개정", "20191231"), V("6", "C", "20200101", "일부개정", "20200101")]
+    ghost = [V("7", "D", "20060405", "제정"), V("8", "E", "20070103", "제정")]
+    return (_ordin_select(vs, "20200601")[0]["mst"] == "2" and _ordin_select(vs, "20200101")[0]["mst"] == "2"
+            and _raises(_ordin_select, vs[:3], "20261201") and _raises(_ordin_select, vs, "20000101")
+            and _ordin_select(vs, "20260630")[0]["mst"] == "2" and _ordin_select(vs, "20261201")[0]["mst"] == "4"
+            and _ordin_select(same, "20200601") == (same[1], 2)
+            and _raises(_ordin_select, [V("9", "F", "20100101", "제정"), V("10", "F", "20260701", "일괄폐지")], "20261201")
+            and "폐지 전 판이 없음" in _catch(_ordin_select, [V("11", "G", "20120101", "폐지")], "20120101")
+            and "ordinId" in _catch(_ordin_select, ghost, "20200101")
+            and "의미를 확인하지 못해" in _catch(_ordin_select, [V("12", "H", "20100101", "폐지제정")], "20200101"))
+
+
+def _ordin_unit_pending():
+    seoul = ("부칙 <제7338호,2019.9.26.>제1조(시행일) 이 조례는 공포한 날부터 시행한다. 부칙 <제7609호,2020.7.16>제1조(시행일) 이 조례는 공포한 날부터 시행한다. "
+             "다만, 제5조제1항, 제9조제1항 및 제2항, 제10조의 개정규정은 2021년 1월 1일부터 시행한다.제2조(적용례) 이 조례는 시행 후 납세의무가 성립하는 분부터 적용한다.")
+    rel = "부칙 <2020. 3. 10.> 제1조(시행일) 이 조례는 공포한 날부터 시행한다. 다만, 제3조의2의 개정규정은 공포 후 6개월이 경과한 날부터 시행한다."
+    paren = "부칙 (2019.05.17 조례 제3910호) 제1조(시행일) 이 조례는 2019년 7월 1일부터 시행한다.제2조(일반적 경과조치) 종전의 규정에 따른다."
+    hyphen = "부칙 <2018-04-23 조례 제5961호> 제1조(시행일) 이 조례는 공포한 날부터 시행한다. 다만, 제7조는 공포 후 3개월이 지난 날부터 시행한다."
+    multi = "부칙 <2020.3.1> 제1조(시행일) 제5조는 2021년 1월 1일부터 시행하고, 제7조는 2022. 1. 1.부터 시행한다."
+    first = ("부칙 제1조(시행일) 이 조례는 공포한 날부터 시행한다. 다만, 제10조의 개정규정은 2027년 1월 1일부터 시행한다. "
+             "부칙 <제100호,2026.3.1.> 제1조(시행일) 이 조례는 공포한 날부터 시행한다.")
+    after = "부칙 <2020.1.10> 이 조례는 공포한 날부터 3개월이 경과한 날부터 시행한다."
+    P = _ordin_pending
+    s, r, pa, hy = P(seoul, "20201001"), P(rel, "20200501"), P(paren, "20190601"), P(hyphen, "20180501")
+    return (len(s) == 1 and s[0]["effective"] == "20210101" and s[0]["articles"] == ["제5조", "제9조", "제10조"] and s[0]["promulgated"] == "20200716"
+            and P(seoul, "20210101") == [] and len(r) == 1 and r[0]["effective"] == "20200911" and r[0]["estimated"]
+            and r[0]["articles"] == ["제3조의2"] and len(P(rel, "20200910")) == 1 and P(rel, "20200911") == []
+            and len(pa) == 1 and pa[0]["articles"] == ["조례 전체"] and pa[0]["effective"] == "20190701" and pa[0]["promulgated"] == "20190517"
+            and len(hy) == 1 and hy[0]["effective"] == "20180724" and hy[0]["articles"] == ["제7조"]
+            and [(p["effective"], p["articles"]) for p in P(multi, "20210601")] == [("20220101", ["제7조"])]
+            and [(p["effective"], p["articles"]) for p in P(multi, "20201001")] == [("20210101", ["제5조"]), ("20220101", ["제7조"])]
+            and [(p["effective"], p["articles"]) for p in P(first, "20260601")] == [("20270101", ["제10조"])]
+            and [(p["effective"], p["articles"], p["estimated"]) for p in P(after, "20200201")] == [("20200411", ["조례 전체"], True)]
+            and _ordin_unit_pending_more())
+
+
+def _ordin_unit_pending_more():
+    P = _ordin_pending
+    full = "부칙 〈2017ㆍ3ㆍ15 조례 제1234호〉 이 조례는 2017년 7월 1일부터 시행한다."
+    sq = "부 칙 [1999-06-23] 이 조례는 공포한 날부터 시행한다. 다만, 제3조는 공포 후 3개월이 경과한 날부터 시행한다."
+    num = "부칙 <조례 제1557호> 이 조례는 공포한 날로부터 시행한다. 다만, 제4조는 공포일부터 1년이 지난 날부터 시행한다."
+    open_ = "부칙 <2026. 4. 3. 조례 제2097호 이 조례는 2026년 7월 1일부터 시행한다."
+    unk = "부칙 <2020.1.1> 이 조례는 공포하는 날부터 시행한다. 다만, 제2조는 「지방세특례제한법 시행령」 부칙에서 정하는 날부터 시행한다."
+    typo = "부칙 <2026ㆍ4ㆍ17 조례 제2957호> 이 조례는 공포한 날부터 시행한다."
+    sj = "부칙 <조례 제2502호, 2023. 12. 11.> 이 조례는 공포한 날부터 시행한다. 부칙 <2024.5.16. 조례 제2522호> 이 조례는 2024년 5월 17일부터 시행한다."
+    first = "부칙 제1조(시행일) 이 조례는 공포 후 6개월이 경과한 날부터 시행한다."
+    titled = "부칙 (국가유산 체제 전환에 따른 일괄개정조례) <제1536호, 2024.8.14.> 이 조례는 공포 후 6월이 경과한 날부터 시행한다."
+    cite = "부칙 <제100호, 2020.1.1> 이 조례는 공포한 날부터 시행한다. 종전의 부칙(2019.5.17.) 제2조에 따른 감면은 2021년 1월 1일부터 시행한다."
+    bad = "부칙 <2019.2.30> 이 조례는 공포 후 3개월이 경과한 날부터 시행한다."
+    until = "부칙 <2002.12.31> 이 조례는 공포한 날로부터 2003년 12월 31일까지 시행한다."
+    ref = "부칙 <2020.1.1> 이 조례는 공포한 날부터 시행한다. 다만, 제5조(공연장에 대한 감면)의 개정규정은 2021년 1월 1일부터 시행한다."
+    own2020 = lambda segs: {i for i, g in enumerate(segs) if g["prom"] == "20200101"}
+    f = P(full, "20170401")
+    return (len(f) == 1 and f[0]["promulgated"] == "20170315" and f[0]["effective"] == "20170701" and f[0]["articles"] == ["조례 전체"]
+            and [(p["effective"], p["articles"]) for p in P(sq, "19990701")] == [("19990924", ["제3조"])]
+            and [(p["effective"], p["articles"]) for p in P(num, "20200601", {"1557": "20200301"})] == [("20210302", ["제4조"])]
+            and P(num, "20200601") == []
+            and [(p["promulgated"], p["effective"]) for p in P(open_, "20260501")] == [("20260403", "20260701")]
+            and [(p["effective"], p["articles"]) for p in P(unk, "20200601", None, own2020)] == [(None, ["제2조"])]
+            and P(unk, "20200601") == [] and [p["effective"] for p in P(unk, "20191231")] == ["20200101"]
+            and [it["prom"] for it in _ordin_items(typo, {"2957": "20250417"})] == ["20250417"]
+            and [(it["effective"], it["estimated"]) for it in _ordin_items(first, None, "20200110")] == [("20200711", True)]
+            and [it["effective"] for it in _ordin_items(first)] == [None]
+            and [(s["no"], s["prom"]) for s in _ordin_segments(titled)] == [("1536", "20240814")]
+            and [p["effective"] for p in P(titled, "20240901")] == ["20250215"]
+            and len(_ordin_segments(cite)) == 1 and [p["articles"] for p in P(cite, "20200601")] == [["제2조"]]
+            and [(it["prom"], it["effective"]) for it in _ordin_items(bad)] == [(None, None)]
+            and [(it["effective"], it["now"]) for it in _ordin_items(until)] == [("20021231", True)]
+            and [p["articles"] for p in P(ref, "20200601")] == [["제5조"]]
+            and [(s["no"], s["prom"]) for s in _ordin_segments("부칙 <제1,118호, 2011.12.30> 이 조례는 2012년 1월 1일부터 시행한다.")] == [("1118", "20111230")]
+            and [p["articles"] for p in P("부칙 <2001.5.1> 이 조례는 공포한 날부터 시행한다. 다만, 이 조례 제9장 보칙 제31조(감면신청 등) 제1항 단서 개정규정은 "
+                                          "2002년 1월 1일부터 시행한다.", "20010601")] == [["제31조"]]
+            and [(it["effective"], it["targets"], it["cited"]) for it in _ordin_items("부칙 <제3163호, 2023.12.21> (○○ 조례 등 일괄정비조례) 이 조례는 2024년 1월 18일부터 시행한다. "
+                                                                          "다만, 제11조(완주군 공인 조례) 는 공포한 날부터 시행한다.")] == [("20240118", [], False), ("20231221", [], True)]
+            and _ordin_own(_ordin_segments(sj, {"2502": "20240516"}), dict(pubNo="2502", pubDate="20240516"), 1) == {1}
+            and [g["prom"] for g in _ordin_segments(sj, {"2502": "20240516"})] == ["20231211", "20240516"]
+            and [(it["effective"], it["targets"]) for it in _ordin_items("부 칙 (개정 2009.12.17 조례 제474호) 제1조【시행일】 이 조례는 2010년 1월 1일부터 시행한다.")] == [("20100101", [])]
+            and _ordin_refs("다만, 제1조부터 제3조까지의 개정규정 및 제7조(문화재 용어 정비에 관한 사항에 한정한다)·제8조의 개정규정은") == ([(1, 0), (2, 0), (3, 0), (7, 0), (8, 0)], [])
+            and _ordin_refs("다만, 제4조의 개정규정 및 부칙 제2조는") == ([(4, 0)], [2])
+            and [(it["effective"], it["targets"], it["cited"]) for it in _ordin_items(
+                "부칙 <조례 제1775호, 2026. 3. 27.> (삼척시 행정기구 및 정원 조례 일부개정조례) 제1조(시행일) 이 조례는 공포한 날부터 시행한다. 다만, 제4조의 개정규정 및 부칙 제2조는 "
+                "2026년 3월 31일부터 시행하고, 제17조제3호다목의 개정규정은 2026년 7월 1일부터 시행한다.제2조(다른 조례의 개정) ①<생략>② 삼척시 시세 감면 조례 일부를 다음과 같이 개정한다.",
+                names={"삼척시시세감면조례"})] == [("20260331", [], False)]
+            and [(it["effective"], it["targets"]) for it in _ordin_items(
+                "부칙 <제2795호, 2022.11.30.> 제1조(시행일) 이 조례는 2022년 12월 31일부터 시행한다. 다만, 제18조제6호의 개정규정은 조합이 출범하는 날부터 시행한다."
+                "제2조(다른 조례의 개정) ① (생략) ② 「예산군 세입징수포상금 지급 조례」 일부를 다음과 같이 개정한다.", names={"예산군세입징수포상금지급조례"})] == [("20221231", [])]
+            and _ordin_via("(○○ 조례 일부개정조례) 제2조(다른 조례의 개정) ① 「갑 조례」 일부를 다음과 같이 개정한다. &#x2461; 「삼척시 시세 감면 조례」 일부를 다음과 같이 개정한다.",
+                           {"삼척시시세감면조례"}) == (2, 2)
+            and [(it["effective"], it["cited"]) for it in _ordin_items(
+                "부칙 <제1호, 2026. 3. 27.> (○○ 조례 일부개정조례) 제1조(시행일) 이 조례는 공포한 날부터 시행한다. 다만, 부칙 제2조제1항은 2026년 7월 1일부터 시행한다."
+                "제2조(다른 조례의 개정) ① 갑 조례 일부를 다음과 같이 개정한다. ② 삼척시 시세 감면 조례 일부를 다음과 같이 개정한다.", names={"삼척시시세감면조례"})] == [("20260327", False)]
+            and [(it["effective"], it["cited"]) for it in _ordin_items(
+                "부칙 <제1호, 2026. 3. 27.> (○○ 조례 일부개정조례) 제1조(시행일) 이 조례는 공포한 날부터 시행한다. 다만, 부칙 제2조제2항은 2026년 7월 1일부터 시행한다."
+                "제2조(다른 조례의 개정) ① 갑 조례 일부를 다음과 같이 개정한다. ② 삼척시 시세 감면 조례 일부를 다음과 같이 개정한다.", names={"삼척시시세감면조례"})] == [("20260701", False)]
+            and [(it["effective"], it["targets"]) for it in _ordin_items("부칙 <2009.01.02 조례 제1823호> 제1조 [시행일] 이 조례는 공포한 날부터 시행한다.")] == [("20090102", [])]
+            and [(it["effective"], it["targets"]) for it in _ordin_items("부칙 <2009.01.02 조례 제1823호> 제1조〔시행일〕 이 조례는 2010년 1월 1일부터 시행한다.")] == [("20100101", [])]
+            and [(it["effective"], it["annex"]) for it in _ordin_items("부칙 <2021.8.30.> 이 규칙은 2022년 2월 3일부터 시행한다. 다만, 별지 제9호서식(갑)의 개정규정은 공포한 날부터 시행한다.")] == [("20220203", False), ("20210830", True)]
+            and [it["effective"] for it in _ordin_items("부칙 <2024.5.1.> 이 조례는 공포한 날부터 시행한다. 다만, 고성군계획 조례 제55조제4항제2호 개정규정은 2024년 9월 15일부터 시행한다.")] == ["20240501"]
+            and [it["effective"] for it in _ordin_items("부칙 <2024.5.10.> 이 조례는 2024년 5월 17일부터 시행한다. 다만, 고성군계획 조례 제55조제4항제2호 개정규정 중 “「근현대문화유산의 보존 및 활용에 관한 법률」 제2조제2호에 따른 등록문화유산” 부분은 2024년 9월 15일부터 시행한다.")] == ["20240517"]
+            and [(it["effective"], it["targets"]) for it in _ordin_items("부칙 <2024.5.1.> 이 조례는 공포한 날부터 시행한다. 다만, 「가나시 시세 감면 조례」 제4조의 개정규정은 2024년 9월 15일부터 시행한다.",
+                                                                     names={"가나시시세감면조례"})] == [("20240501", []), ("20240915", [(4, 0)])]
+            and [(it["effective"], it["targets"], it["cited"]) for it in _ordin_items("부 칙 <조례 제1610호, 2024. 5. 17.>(○○ 조례 등 10개 조례 일부개정조례) 이 조례는 2024년 5월 17일부터 시행한다. "
+                "다만, 「서울특별시 종로구 구세 감면 조례」 제3조제1항의 개정 규정은 「○○ 조례」가 최초 시행된 날부터 시행한다.", names={"서울특별시종로구구세감면조례"})] == [("20240517", [], False), (None, [(3, 0)], False)]
+            and [(it["effective"], it["targets"], it["cited"]) for it in _ordin_items("부칙 <제100호, 2024.5.1.> 이 조례는 공포한 날부터 시행한다. 다만, 「지방세특례제한법」 제92조의2에 따른 감면의 개정규정은 2025년 1월 1일부터 시행한다.")] == [("20240501", [], False), ("20250101", [], True)]
+            and [(it["targets"], it["cited"]) for it in _ordin_items("부칙 <제100호, 2024.5.1.> 이 조례는 공포한 날부터 시행한다. 다만, 「지방세법」 제7조에 따른 제5조의 개정규정은 2025년 1월 1일부터 시행한다.")][1] == ([(5, 0)], True)
+            and [(it["targets"], it["ranges"], it["cited"]) for it in _ordin_items("부 칙 (○○시 조례 일괄개정조례) <제100호, 2024.5.1.> 이 조례는 공포한 날부터 시행한다. 다만, 「가나시 시세 감면 조례」 제4조 및 제5조, 같은 조례 제7조부터 제9조까지의 개정규정은 2024년 9월 15일부터 시행한다.",
+                                                                     names={"가나시시세감면조례"})][1] == ([(4, 0), (5, 0), (7, 0), (8, 0), (9, 0)], [((7, 0), (9, 0))], False)
+            and [it["targets"] for it in _ordin_items("부 칙 (○○시 조례 일괄개정조례) <제100호, 2024.5.1.> 이 조례는 공포한 날부터 시행한다. 다만, 「나가나시 시세 감면 조례」 제4조의 개정규정은 2024년 9월 15일부터 시행한다.",
+                                                      names={"가나시시세감면조례"})] == [[]]  # 다른 조례 단서라 버림
+            and [it["effective"] for it in _ordin_items("부칙 <제100호, 2024.5.1.> 이 조례는 「지방자치법」 제5조에 따른 판단 기준일부터 시행한다.")] == [None]
+            and _ordin_add_hangs("다만, 부칙 제2조제1항부터 제3항까지는", 2) == {1, 2, 3} and _ordin_add_hangs("다만, 부칙 제2조제3항 및 제2항은", 2) == {2, 3}
+            and [it["annex"] for it in _ordin_items("부칙 <제100호, 2024.5.1.> 이 조례는 공포한 날부터 시행한다. 다만, 감면신청 서식 전산화에 관한 개정규정은 2025년 1월 1일부터 시행한다.")] == [False, False]
+            and [(it["effective"], it["targets"]) for it in _ordin_items("부칙 <2024.5.1.> 이 조례는 「지방자치법」 제5조에 따라 시가 설치되는 날부터 시행한다.")] == [(None, [])]
+            and [(it["targets"], it["cited"]) for it in _ordin_items("부칙 (○○ 등 12개 조례 일괄정비조례) <제7473호, 2022.10.31.> 이 조례는 공포한 날부터 시행한다. 다만, 제16조의 개정규정은 2023년 1월 1일부터 시행한다.")] == [([], False), ([], True)]
+            and _ordin_relevant(dict(targets=[(5, 0), (7, 0)], ranges=[((5, 0), (7, 0))], cited=False), (5, 2))
+            and not _ordin_relevant(dict(targets=[], cited=False, annex=True), (3, 0))
+            and [g["no"] for g in _ordin_segments("부칙 <2001.1.1> 이 조례는 공포한 날부터 시행한다. 부 칙 (2023. 12. 15. 「전북특별자치도 설치 등에 관한 특별법」 시행에 따른 명칭 변경을 위한 "
+                                                   "군산시 조례 일괄개정조례 제2120호) 이 조례는 2024년 1월 18일부터 시행한다.")] == [None, "2120"]
+            and _ordin_unit_trust()
+            and [(it["effective"], it["targets"]) for it in _ordin_items("부칙 <제100호, 2020.1.1> 이 조례는 공포한 날부터 시행한다. 다만, 제7조 는 2021년 1월 1일부터 시행한다.",
+                                                                          None, None, None, {"100"})] == [("20200101", []), ("20210101", [])]
+            and [p["articles"] for p in P("부칙 <2020.1.1> 이 조례는 공포한 날부터 시행한다. 다만, 제5조(공연장 감면) 는 2021년 1월 1일부터 시행한다.", "20200601")] == [["제5조"]]
+            and [(x["date"], x["targets"]) for x in _ordin_expiries(_ordin_segments("부칙 <2012.3.22> 이 조례는 공포한 날부터 시행한다. "
+                                                                                     "다만, 제2조의 개정규정은 2012년 12월 31일까지 효력을 가진다."))] == [("20121231", [(2, 0)])])
+
+
+def _ordin_unit_trust():
+    """부칙 대상 조가 그 판에서 실제로 바뀐 조와 안 맞으면 cited(바뀐 조만 관련), 맞으면 조 단위로 믿는다."""
+    gr = "부칙 <조례 제2220호, 2024.5.3., ○○ 조례 등 29개 조례의 일부개정에 관한 조례> 이 조례는 공포한 날부터 시행한다. 다만, 제1조부터 제6조까지의 개정규정은 2024년 5월 17일부터 시행한다."
+    sj = "부칙 <제2025호, 2022.12.20> 이 조례는 2023년 1월 1일부터 시행한다. 다만, 제3조의 개정규정은 공포한 날부터 시행한다."
+    a = _ordin_items(gr.replace("29개 조례의 일부개정에 관한 ", ""), own=lambda segs: {0})
+    ok_a = not _ordin_trust(a, {(4, 0)}, lambda it: it["own"]) and [(it["effective"], it["targets"], it["cited"]) for it in a] == [("20240503", [], False), ("20240517", [], True)]
+    ok_rel = _ordin_relevant(a[1], (4, 0)) and not _ordin_relevant(a[1], (2, 0)) and _ordin_relevant(a[1], None)
+    b = _ordin_items(sj, own=lambda segs: {0})
+    ok_b = _ordin_trust(b, {(3, 0), (5, 0)}, lambda it: it["own"]) and [it["targets"] for it in b] == [[], [(3, 0)]]
+    c = _ordin_items(gr, own=lambda segs: {0})  # '29개 조례' → 일괄
+    return ok_a and ok_rel and ok_b and all(not it["targets"] for it in c) and c[1]["cited"]
+
+
+def _ordin_unit_skip():
+    """판 건너뛰기 판단(자기 부칙만, 모든 문구가 기준일 뒤일 때만). 재리뷰 반례 김제·장수·순창·수원 모양."""
+    def items(addenda, pub_no, pub_date, same_pub=1, change="일부개정"):
+        sel = dict(pubNo=pub_no, pubDate=pub_date, change=change)
+        return _ordin_items(addenda, None, None, lambda segs: _ordin_own(segs, sel, same_pub))
+    suwon = "부칙 (2019.05.17 조례 제3910호) 제1조(시행일) 이 조례는 2019년 7월 1일부터 시행한다.제2조(일반적 경과조치) 종전의 규정에 따른다."
+    gimje = ("부 칙 <조례 제1624호, 전북특별자치도 설치 등에 관한 특별법 시행에 따른 명칭 변경을 위한 김제시 조례 일괄개정조례 2023.12.19.> 이 조례는 2024년 1월 18일부터 시행한다."
+             "부 칙 <조례 제1628호, 일부개정 2023.12.19.> 제1조(시행일) 이 조례는 공포한 날부터 시행한다.제2조(일반적 적용례) 이 조례는 이 조례 시행 이후 최초로 납세의무가 성립하는 경우부터 적용한다.")
+    jangsu = ("부 칙 <조례 제2717호, 2023. 12. 1.> 제1조(시행일) 이 조례는 공포한 날부터 시행한다. 단, “전라북도”를 “전북특별자치도”로 하는 개정 규정은 "
+              "2024년 1월 18일부터 시행한다.제2조(일반적 경과조치) 종전의 규정에 따른다.")
+    sunchang = "부 칙 <2023.12.15. 조례2846> (순창군 자치법규 일제정비 조례) 제1조(시행일) 이 조례는 공포 후 20일이 경과한 날부터 시행한다.제2조(효력기간) 생략"
+    nohead = "부칙 제1조(시행일) 이 조례는 2012년 1월 1일부터 시행한다."
+    L = _ordin_late_whole
+    g28, g24, js, sc = items(gimje, "1628", "20231219", 2), items(gimje, "1624", "20231219", 2), items(jangsu, "2717", "20231201"), items(sunchang, "2846", "20231215")
+    return (L(items(suwon, "3910", "20190517"), "20190601") == "20190701" and L(items(suwon, "3910", "20190517"), "20190701") is None
+            and L(g28, "20231220") is None and L(g24, "20231220") == "20240118"
+            and [(p["effective"], p["articles"]) for p in _ordin_pending_items(g28, "20231220")] == [("20240118", ["조례 전체"])]
+            and L(js, "20231215") is None and [(p["effective"], p["articles"]) for p in _ordin_pending_items(js, "20231215")] == [("20240118", ["조례 전체"])]
+            and L(sc, "20231220") == "20240105" and [it["targets"] for it in sc] == [[]]
+            and L(_ordin_items(nohead, None, "20111230", lambda segs: _ordin_own(segs, dict(pubNo="9", pubDate="20111230"), 1)), "20111231") == "20120101"
+            and _ordin_own([dict(head="2023.12.19", prom="20231219", no=None, body="시행")], dict(pubNo="1628", pubDate="20231219"), 2) == set()
+            and _ordin_own([dict(head="2023.12.19", prom="20231219", no=None, body="시행")], dict(pubNo="1628", pubDate="20231219"), 1) == {0}
+            and _ordin_own([dict(head="제1398호, 2024.12.9.", prom="20241209", no="1398", body="시행"), dict(head="제1526호, 2026.5.26.", prom="20260526", no="1526", body="시행")],
+                           dict(pubNo="1525", pubDate="20260526"), 1) == {1}
+            and _ordin_own([dict(head="제1624호, 2023.12.19.", prom="20231219", no="1624", body="시행"), dict(head="제1629호, 2023.12.19.", prom="20231219", no="1629", body="시행")],
+                           dict(pubNo="1628", pubDate="20231219"), 2) == set()
+            and _ordin_own([dict(head="제1628호, 2023.12.19.", prom="20231219", no="1628", body="  ")], dict(pubNo="1628", pubDate="20231219"), 1) == set())
+
+
+def _ordin_unit_no_check():
+    return (_ordin_unit_no({"조문번호": ["000500", "000500"], "조내용": "제4조의2(지방의료원에 대한 감면) ① …"}) == ((4, 2), True)
+            and _ordin_unit_no({"조문번호": "000300", "조내용": "제3조(목적) 이 조례는"}) == ((3, 0), False)
+            and _ordin_unit_no({"조문번호": "000300", "조내용": "① 본문 머리 없음"}) == ((3, 0), False))
+
+
 NTS_AND_MAX = 300  # 본문 AND 계산 때 단어 하나의 본문 검색 건수 상한(=API 3쪽). 넘는 단어는 AND에서 빼고 note에 남긴다(속도)
 
 
@@ -828,6 +2008,10 @@ TOOLS = [
          inputSchema=dict(type="object", properties=dict(query=dict(type="string"), scope=dict(type="string", enum=["both", "title", "body"]), display=dict(type="integer"), page=dict(type="integer"), sort=dict(type="string", enum=["ddes", "dasc"]), refresh=_REFRESH), required=["query"])),
     dict(name="nts_pack", description="국세청 예규 여러 건(ids=ntstDcmId 배열, 20건까지)을 받아 파일 하나(out=경로)로 쓴다. full=false면 요약표(사실관계·질의요지·요지 앞부분: 후보 고르기용), full=true면 본문 전체(인용·리뷰어 공유용). 한 번 받은 예규는 캐시에서 즉시 나온다.",
          inputSchema=dict(type="object", properties=dict(ids=dict(type="array", items=dict(type="string")), out=dict(type="string"), full=dict(type="boolean"), refresh=_REFRESH), required=["ids", "out"])),
+    dict(name="ordin_versions", description="자치법규(조례·규칙) 판 목록(연혁, 폐지 판 포함). name=지자체명을 넣은 조례 이름(법제처 표기, 공백 무시). 이름이 같은 판이 있는 자치법규ID의 판을 모두 준다(같은 ID면 옛 이름 판 포함). 같이 검색된 다른 ID(옛 이름 조례 등)는 others. ordin_article의 efYd·ordinId를 고를 때 쓴다.",
+         inputSchema=dict(type="object", properties=dict(name=dict(type="string"), refresh=_REFRESH), required=["name"])),
+    dict(name="ordin_article", description="자치법규(조례·규칙) 기준일 판 조문. name=지자체명을 넣은 조례 이름(예: '서울특별시 시세 감면 조례'), jo='제3조'|'제4조의2'(생략하면 그 판의 목차만), efYd=기준일 YYYYMMDD(생략하면 오늘), ordinId=같은 이름 조례가 둘 이상 시행 중일 때 고를 자치법규ID. 그날 시행 중이던 판을 연혁에서 골라 본문을 받고 자치법규ID·일련번호·시행일·공포일을 대조한다. 기준일 현재 폐지면 실패(폐지 전 판으로 대체하지 않음). 부칙에 기준일 뒤 시행 단서가 있으면 warnings와 in_force_text_verified=false를 주고, 요청한 조가 대상이면 개정 전 판 문언(prior_article)도 준다. 부칙은 addenda(6,000자를 넘으면 앞쪽 옛 부칙을 자름). 법제처 시행일자가 판 자신의 부칙과 다르면 부칙을 따른다(skipped_versions, 뒤에 공포된 판에서 먼저 시행된 조는 later_article). 단, 부칙 단서가 이 조례의 어느 조인지 모르면(일괄개정조례 부칙 등) 법제처 시행일자를 따르고 그 판에서 바뀐 조에 경고한다. 유효기간·적용시한은 그 판 자신의 부칙에 적힌 것만 경고한다. ID가 다른 조례(지자체 통합 등)는 잇지 않는다. 적용례·경과조치 해석과 법적 적용 검증은 별도.",
+         inputSchema=dict(type="object", properties=dict(name=dict(type="string"), jo=dict(type="string"), efYd=dict(type="string"), ordinId=dict(type="string"), refresh=_REFRESH), required=["name"])),
 ]
 
 
@@ -849,6 +2033,10 @@ def _call(name, a):
         return nts_pack(a["ids"], a["out"], bool(a.get("full")), r)
     if name == "nts_search":
         return nts_search(a["query"], a.get("scope", "both"), a.get("display", 20), a.get("page", 1), a.get("sort", "ddes"), r)
+    if name == "ordin_versions":
+        return ordin_versions(a["name"], r)
+    if name == "ordin_article":
+        return ordin_article(a["name"], a.get("jo"), a.get("efYd"), a.get("ordinId"), r)
     raise ValueError("unknown tool " + str(name))
 
 
@@ -866,7 +2054,7 @@ def handle_rpc(line):
     if method == "initialize":
         want = str(params.get("protocolVersion", ""))
         ver = want if want in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0]
-        return dict(jsonrpc="2.0", id=mid, result=dict(protocolVersion=ver, capabilities=dict(tools={}), serverInfo=dict(name="lawkit", version="0.2.1")))
+        return dict(jsonrpc="2.0", id=mid, result=dict(protocolVersion=ver, capabilities=dict(tools={}), serverInfo=dict(name="lawkit", version="0.3.0")))
     if mid is None or (isinstance(method, str) and method.startswith("notifications/")):
         return None
     if method == "tools/list":
@@ -903,6 +2091,11 @@ def _unit_checks():
         ("_jo 비정상 거부", lambda: all(_raises(_jo, s) for s in ["제1조abc", "제1조제2항", "1.5", "제0조", "제12345조"])),
         ("_efyd 검증", lambda: _efyd("2026-01-02") == "20260102" and _raises(_efyd, "0102")),
         ("eflaw 연혁 검색은 nw=1,2,3 명시(현행만 오는 것 방지)", lambda: _search_params("eflaw", "법인세법", 2) == dict(target="eflaw", query="법인세법", display=PAGE, nw="1,2,3", page=2) and "nw" not in _search_params("law", "법인세법")),
+        ("조례 판 선택: 기준일·같은 시행일 여러 판·폐지·일괄폐지·폐지 판만·제정 전·통합 후 새 조례·폐지 기록 없는 옛 ID", _ordin_unit_select),
+        ("조례 부칙 시행일 문구 찾기(꺾쇠·괄호·하이픈·머리 없는 부칙, 한 문장 여러 날짜, 공포 후 N개월)", _ordin_unit_pending),
+        ("조례 조 번호는 본문 머리 우선(조문번호 필드가 어긋난 판)", _ordin_unit_no_check),
+        ("조례 판 건너뛰기는 자기 부칙(공포번호)의 시행 문구가 모두 기준일 뒤일 때만(김제·장수·순창·수원 모양)", _ordin_unit_skip),
+        ("조례 조문번호 파싱(000402→제4조의2)", lambda: _ordin_no({"조문번호": ["000402", "000402"]}) == (4, 2) and _ordin_no({"조문번호": "12", "조문가지번호": "3"}) == (12, 3)),
         ("응답 속 OC=값 링크를 가림(키 단독 문자열·OC=***·TOC= 같은 본문은 그대로)", lambda: _scrub_oc('{"l":"/DRF/lawService.do?OC=ab12&target=law","t":"ab12","m":"?OC=***&x","n":"TOC=5mg"}') == '{"l":"/DRF/lawService.do?OC=***&target=law","t":"ab12","m":"?OC=***&x","n":"TOC=5mg"}'),
         ("캐시의 OC=키 가림: 처음 열 때 전체, 그 뒤엔 새로 쓴 행(옛 버전이 다시 써도)", _unit_cache_scrub),
         ("공개 URL에 인증키 없음", lambda: "OC=" not in _public_url("lawService.do", dict(target="law", MST="1", JO="000100"))),
@@ -948,6 +2141,25 @@ def _live_checks():
         ("흔한 단어는 AND에서 빠지고 note에 남음(가지급금 642건)", lambda: "AND에서 뺌" in nts_search("가지급금 인정이자", scope="body")["note"]),
         ("예규 요약표에 사실관계가 뽑힘(서면-2024-법규국조-3783)", lambda: "A법인은 해외소재 지주회사" in (lambda p: (nts_pack(["200000000000013380"], p), open(p, encoding="utf-8").read())[1])(str(CACHE_DIR / "selftest_triage.md"))),
         ("조문 기준일 생략: 오늘까지 시행된 판의 시행일 본문", lambda: (lambda r: r["requestedDate"] == time.strftime("%Y%m%d") and r["efYd"] <= r["requestedDate"] and r["source_metadata_matched"] and "target=eflaw" in r["source"])(law_article("부가가치세법", "제60조"))),
+        ("조례 기준일 판: 서울특별시 시세 감면 조례 2020-06-01 → 2019-09-26 시행판(일련번호 1409875)", lambda: (lambda r: r["mst"] == "1409875" and r["efYd"] == "20190926" and "시각장애인" in r["articles"][0]["text"])(ordin_article("서울특별시 시세 감면 조례", "제3조", "20200601"))),
+        ("조례 판 목록: 옛 이름 판까지 한 ID로 묶음(서울 시세 감면 조례 50판 초과)", lambda: (lambda r: r["count"] > 50 and len(r["ids"]) == 1 and any(_ordin_norm(n) != _ordin_norm("서울특별시 시세 감면 조례") for n in r["ids"][0]["names"]))(ordin_versions("서울특별시 시세 감면 조례"))),
+        ("폐지 조례: 폐지일엔 실패, 전날은 폐지 전 판(광주광역시 시세 감면 조례)", lambda: _raises(ordin_article, "광주광역시 시세 감면 조례", "제1조", "20260701") and ordin_article("광주광역시 시세 감면 조례", "제1조", "20260630")["efYd"] < "20260701"),
+        ("조 생략 → 목차(서울 시세 감면 조례 2025-12-31 판에 제4조의2)", lambda: any(t["label"] == "제4조의2" for t in ordin_article("서울특별시 시세 감면 조례", efYd="20251231")["toc"])),
+        ("부칙 시행일 단서: 서울 시세 감면 조례 제5조 2020-10-01 → 경고와 개정 전 판(2019-09-26) 문언", lambda: (lambda r: r["mst"] == "1518263" and not r["in_force_text_verified"] and r["prior_article"]["efYd"] == "20190926" and "제146조제2항" in (r["prior_article"]["text"] or "") and "제146조제3항" in r["articles"][0]["text"])(ordin_article("서울특별시 시세 감면 조례", "제5조", "20201001"))),
+        ("ID가 다른 옛 조례 안내: 광주 시세 감면 조례 2005-01-01 → 광주광역시세감면조례", lambda: "광주광역시세감면조례" in _catch(ordin_article, "광주광역시 시세 감면 조례", "제1조", "20050101")),
+        ("부칙상 늦게 시행되는 판 건너뜀: 수원시 시세 감면 조례 2019-06-01 → 2019-01-01 판(2019-05-17 판은 부칙상 2019-07-01 시행)", lambda: (lambda r: r["mst"] == "1378546" and r["skipped_versions"][0]["mst"] == "1394609")(ordin_article("수원시 시세 감면 조례", "제2조", "20190601"))),
+        ("같은 날 공포된 다른 판의 늦은 시행일로 건너뛰지 않음: 김제시 시세 감면 조례 제5조 2023-12-20 → 2023-12-19 판(제1628호)·경고·개정 전 판", lambda: (lambda r: r["mst"] == "1883613" and not r["in_force_text_verified"] and r["prior_article"]["efYd"] == "20221219")(ordin_article("김제시 시세 감면 조례", "제5조", "20231220"))),
+        ("문장 중간 부칙 조 제목·공포 후 N일: 순창군 군세 감면 조례 제4조 2023-12-20 → 2023-12-15 판(부칙상 2024-01-05 시행) 건너뜀", lambda: (lambda r: r["mst"] == "1703813" and r["skipped_versions"][0]["mst"] == "1884693")(ordin_article("순창군 군세 감면 조례", "제4조", "20231220"))),
+        ("뒤 판 부칙상 먼저 시행된 조: 세종특별자치시 시세 감면 조례 제3조 2022-12-25 → 앞 판·경고·later_article(제3조 삭제)", lambda: (lambda r: r["mst"] == "1701279" and not r["in_force_text_verified"] and "삭제" in (r["later_article"]["text"] or ""))(ordin_article("세종특별자치시 시세 감면 조례", "제3조", "20221225"))),
+        ("법제처 시행일자보다 부칙이 이른 판: 인천광역시 중구 구세 감면 조례 제7조 2023-12-28 → 2023-12-26 공포 판(부칙 공포한 날, 제4·6조만 2024-01-01)", lambda: (lambda r: r["mst"] == "1887953" and r["efYd"] == "20231226" and r["in_force_text_verified"])(ordin_article("인천광역시 중구 구세 감면 조례", "제7조", "20231228", "2182433"))),
+        ("일괄개정 부칙의 조 번호를 믿지 않음: 구리시 시세감면 조례 제4조 2024-05-10 → 경고·false(바뀐 조는 제4조뿐, 부칙은 '제1조부터 제6조까지 … 2024년 5월 17일부터')", lambda: (lambda r: not r["in_force_text_verified"])(ordin_article("구리시 시세감면 조례", "제4조", "20240510", "2038212"))),
+        ("일괄개정 판에서 안 바뀐 조는 그대로 확인: 구리시 시세감면 조례 제2조 2024-05-10", lambda: (lambda r: r["in_force_text_verified"])(ordin_article("구리시 시세감면 조례", "제2조", "20240510", "2038212"))),
+        ("다른 조례 부칙으로 고친 판은 그 부칙의 '부칙 제K조' 시행일로: 삼척시 시세 감면 조례 제8조 2026-03-28 → 2025-10-10 판, 2026-03-31 → 2026-03-27 공포 판(행정기구 조례 부칙 제2조, 2026-03-31 시행)", lambda: (lambda a, b: a["mst"] == "2077663" and a["in_force_text_verified"] and b["mst"] == "2117095" and b["in_force_text_verified"])(ordin_article("삼척시 시세 감면 조례", "제8조", "20260328", "2230317"), ordin_article("삼척시 시세 감면 조례", "제8조", "20260331", "2230317"))),
+        ("일괄개정조례 부칙(단서가 이 조례 조인지 미확인)이면 법제처 시행일자를 따름: 부산광역시 부산진구 구세 감면 조례 제4조 2024-05-20 → 앞 판·경고·later_article(일괄개정조례 제2조, 단서 2024-05-31)", lambda: (lambda r: r["mst"] == "1878427" and not r["in_force_text_verified"] and r["later_article"]["mst"] == "1923379")(ordin_article("부산광역시 부산진구 구세 감면 조례", "제4조", "20240520"))),
+        ("별지 서식만 적은 단서로 판 시행일을 앞당기지 않음: 경상북도 도세 징수조례 시행규칙 제4조 2021-10-01 → 2019-05-02 판(2021-08-30 판은 2022-02-03 시행)", lambda: (lambda r: r["mst"] == "1392979" and r["in_force_text_verified"])(ordin_article("경상북도 도세 징수조례 시행규칙", "제4조", "20211001"))),
+        ("부칙 조 제목 【】: 울산광역시 동구 구세 감면 조례 제2조 2009-12-20 → 2009-12-17 공포 판 건너뜀(부칙 2010-01-01)", lambda: (lambda r: r["mst"] == "675801")(ordin_article("울산광역시 동구 구세 감면 조례", "제2조", "20091220", "2100904"))),
+        ("시행일자 99991231 판은 부칙 시행일로: 강남구 구세 감면 조례 2008-06-01 → 2008-05-09 공포 판", lambda: (lambda r: r["mst"] == "1044582" and r["efYd"] == "20080509")(ordin_article("서울특별시 강남구 구세 감면 조례", "제5조", "20080601", "2142464"))),
+        ("조문번호 필드가 어긋난 판: 강남구 구세 감면 조례 2008-04-01 제5조 → 본문 머리 '제5조'", lambda: (lambda r: r["mst"] == "1044581" and r["articles"][0]["text"].startswith("제5조(노인복지시설"))(ordin_article("서울특별시 강남구 구세 감면 조례", "제5조", "20080401", "2142464"))),
         ("캐시 전체에 OC=키 없음(0.3.0 전 버전이 쓴 행은 실행할 때마다 가림)", lambda: not any(_OC_IN_TEXT.search(v) for (v,) in _db().execute("SELECT v FROM c WHERE instr(v, 'OC=') > 0"))),
     ]
     ok = True
@@ -996,6 +2208,8 @@ def main():
     p = sub.add_parser("refs"); p.add_argument("name"); p.add_argument("jo"); p.add_argument("--efyd")
     p = sub.add_parser("pack"); p.add_argument("ids", nargs="+"); p.add_argument("--out", required=True); p.add_argument("--full", action="store_true")
     p = sub.add_parser("nts"); p.add_argument("query"); p.add_argument("--scope", default="both", choices=["both", "title", "body"]); p.add_argument("--display", type=int, default=20); p.add_argument("--page", type=int, default=1); p.add_argument("--sort", default="ddes", choices=["ddes", "dasc"])
+    p = sub.add_parser("ordin"); p.add_argument("name"); p.add_argument("jo", nargs="?"); p.add_argument("--efyd"); p.add_argument("--ordin-id")
+    p = sub.add_parser("ordin-versions"); p.add_argument("name")
     a = ap.parse_args()
     if a.mcp:
         return serve_mcp()
@@ -1011,6 +2225,8 @@ def main():
         elif a.cmd == "refs": r = law_refs(a.name, a.jo, a.efyd, a.refresh)
         elif a.cmd == "pack": r = nts_pack(a.ids, a.out, a.full, a.refresh)
         elif a.cmd == "nts": r = nts_search(a.query, a.scope, a.display, a.page, a.sort, a.refresh)
+        elif a.cmd == "ordin": r = ordin_article(a.name, a.jo, a.efyd, a.ordin_id, a.refresh)
+        elif a.cmd == "ordin-versions": r = ordin_versions(a.name, a.refresh)
         else:
             ap.print_help(); return 2
     except (ConfigError, LookupError, ValueError, RuntimeError) as e:
