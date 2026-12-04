@@ -17,7 +17,7 @@ Korean Law MCP도 4.15.10(2026-10-24 배포)부터 국세청 예규 본문을 �
 ## 설치 (Claude Code · Claude 데스크톱 앱 Code 탭)
 
 준비물
-- Korean Law MCP를 이미 쓰고 있으면 됩니다. 법제처 인증키(`LAW_OC`)는 그 설정에서 그대로 가져다 씁니다. 커넥터로만 연결해 설정 파일에 키가 없으면, 설치 중에 Claude가 키를 한 번 물어봅니다
+- Korean Law MCP를 이미 쓰고 있으면 됩니다. `claude mcp add`(기본·사용자 범위)나 데스크톱 앱 설정 파일에 법제처 인증키(`LAW_OC`)를 넣어 등록했거나 환경변수 `LAW_OC`가 있으면, lawkit이 실행할 때 그 키를 직접 읽으므로 설치할 때 키를 옮겨 적지 않습니다. 플러그인·커넥터·원격 주소로 연결했거나 프로젝트 `.mcp.json`에 `${LAW_OC}`로만 적었다면 lawkit이 키를 찾지 못하므로, 설치 끝에 Claude가 안내하는 대로 키를 직접 넣습니다. 키를 채팅창에 붙여 넣지 마세요(대화 기록에 남습니다)
 - Python 3.10 이상 (Windows는 설치할 때 "Add python.exe to PATH" 체크. 없으면 설치 중에 Claude가 안내합니다)
 
 Claude Code(또는 데스크톱 앱 Code 탭의 로컬 세션)에 아래 한 줄을 붙여넣으세요. 설치 위치와 등록은 Claude가 이 README의 「Claude가 할 일」대로 처리합니다.
@@ -28,7 +28,7 @@ https://github.com/recastfai/lawkit 설치해줘
 
 등록이 끝나면 앱(또는 Claude Code)을 완전히 종료했다가 다시 켜세요.
 
-이미 설치했다면 아래 한 줄로 업데이트하세요. 예전 버전은 지금 법제처에서 법령 연혁을 1판만 받아 과거 시행일 조회가 실패하고, 법제처 응답 속 링크에 든 인증키를 캐시에 남깁니다.
+이미 설치했다면 아래 한 줄로 업데이트하세요. 0.3.0 전 버전은 지금 법제처에서 법령 연혁을 1판만 받아 과거 시행일 조회가 실패하고, 법제처 응답 속 링크에 든 인증키를 캐시에 남깁니다. 0.3.1은 보안 점검에서 나온 문제를 고쳤습니다(예규 묶음 파일을 아무 경로에나 쓸 수 있던 것, 설치 절차가 인증키를 대화 기록에 남기던 것 등).
 
 ```
 https://github.com/recastfai/lawkit 업데이트해줘
@@ -94,7 +94,9 @@ python lawkit.py --selftest
 - 적용례·경과조치와 새 조례 부칙의 소급 적용은 판단하지 않습니다. 결과의 `addenda`(부칙)나 `link`(법제처 화면)로 확인하세요. `addenda`는 6,000자를 넘으면 앞쪽 옛 부칙을 자르고(`truncated: true`) 그 판 자신의 최근 부칙을 남깁니다. 예를 들어 `전남광주통합특별시 시세 감면 조례` 부칙 제4조는 제6조제1항·제8조제1항을 2026-01-01 취득분부터 적용합니다.
 - 자치법규ID가 바뀌면 별개 조례로 보고 잇지 않습니다(지자체 통합 등). 전부개정 때 법제처가 ID를 새로 매긴 경우도 있습니다. 예를 들어 `광주광역시 시세 감면 조례`는 2026-07-01 폐지됐고, 같은 날 제정된 `전남광주통합특별시 시세 감면 조례`는 그 이름으로 따로 조회합니다. 또 2007-01-01 전부개정 때 ID가 바뀌어, 그 전 판은 `광주광역시세감면조례`로 조회합니다. 기준일이 첫 판보다 앞서면 같이 검색된 옛 이름 조례를 오류문에 알려 줍니다.
 - 같은 이름의 옛 조례가 폐지 기록 없이 남아 있으면 후보가 둘이라 실패합니다. 오류문에 나온 ID 중 하나를 `ordinId`(CLI `--ordin-id`)로 지정하세요(예: `제주특별자치도세 감면 조례`, `경기도 도세 감면 조례`, `서울특별시 강남구 구세 감면 조례`, `인천광역시 중구 구세 감면 조례`, `경기도 도세 조례`, `고성군 군세 감면 조례`).
-- 인증키는 요청 URL에만 들어가고 응답·오류문·캐시에는 남지 않습니다. 법제처 응답 속 링크에 든 인증키도 캐시에 저장하기 전에 가립니다. 예전 버전이 캐시에 남긴 인증키는 업데이트한 뒤 실행할 때 가립니다. 다른 세션에서 예전 버전이 아직 돌며 다시 남겨도 다음 실행 때 가립니다.
+- 인증키는 요청 URL에만 넣습니다. 법제처 응답 속 링크에 든 인증키는 캐시에 저장하기 전과 캐시에서 꺼낼 때 모두 가리므로 응답·오류문에 나오지 않습니다. 0.3.0 전 버전이 캐시에 남긴 인증키는 실행할 때 가리고, 하루에 한 번은 캐시 전체를 다시 봅니다. macOS·Linux에서는 캐시 폴더(`LAWKIT_CACHE`로 정한 폴더 포함)와 파일을 본인만 읽을 수 있게 바꾸므로, 여러 사람이 같이 쓰는 폴더를 `LAWKIT_CACHE`로 정하지 마세요.
+- 인증키는 환경변수 `LAW_OC`, `~/.claude.json`, Claude 데스크톱 앱 설정(`claude_desktop_config.json`) 순서로 찾고, 설정 안에서는 korean-law·lawkit 항목(사용자 범위, 기본(local) 범위)을 봅니다. 찾았는지는 `python lawkit.py --check-key`로 확인합니다(키 값은 출력하지 않습니다. 찾으면 `FOUND`와 종료 코드 0, 못 찾으면 `MISSING`과 종료 코드 1).
+- `nts_pack`은 이미 있는 폴더 안의 `.md` 파일에만 씁니다. 숨김 폴더(`.claude`·`.ssh` 등), 네트워크·장치 경로, 짧은 이름(`CLAUDE~1` 꼴)에는 쓰지 않고(링크 폴더는 실제 위치로 다시 봅니다), `nts_pack`이 만들지 않은 파일은 덮어쓰지 않습니다.
 - 조회 결과는 원문 확인을 돕는 자료입니다. 세무 판단과 신고 책임은 사용자에게 있습니다.
 
 ---
@@ -108,26 +110,34 @@ python lawkit.py --selftest
 - 업데이트 요청이면 새로 받지 않는다. 기존 `lawkit` 폴더에서 `git -C <lawkit 폴더> pull`을 하고(ZIP으로 받았으면 새 ZIP의 `lawkit.py`로 바꾼다) Step 4로 간다
 - `python --version`(Windows) 또는 `python3 --version`(macOS·Linux)이 3.10 이상인지 본다. 없으면 설치를 안내하고 멈춘다
 
-**Step 2. 인증키 (korean-law 설정에서 가져온다)**
-- 아래 순서로 korean-law 항목의 `env.LAW_OC`를 찾아 같은 값을 쓴다. 값은 화면에 출력하지 않는다
-  1. `~/.claude.json`의 `mcpServers.korean-law`
-  2. Claude 데스크톱 앱 설정 `claude_desktop_config.json`(Windows `%APPDATA%\Claude\`, macOS `~/Library/Application Support/Claude/`)의 `mcpServers` 중 korean-law 항목
-  3. 프로젝트 `.mcp.json`
-- 셋 다 없으면 사용자에게 `LAW_OC` 값을 묻는다. 키는 저장소 안 어떤 파일에도 쓰지 않는다
+**Step 2. 인증키 확인 (값을 읽거나 옮기지 않는다)**
+- lawkit은 실행할 때 korean-law 설정의 인증키를 직접 읽는다. 그래서 설치할 때 키 값을 읽거나, 화면에 띄우거나, 명령에 넣지 않는다. 키를 다루면 대화 기록과 셸 기록에 남는다
+- 설정 파일 내용과 `claude mcp get`·`claude mcp list` 출력도 화면에 띄우지 않는다(키가 함께 찍힌다)
+- 확인은 `python <lawkit 폴더>/lawkit.py --check-key`로만 한다(macOS·Linux는 `python3`). 첫 단어가 `FOUND`(종료 코드 0)이면 Step 3으로 간다. 출력 글자가 깨져도 종료 코드로 판단하고 설정 파일을 열어 보지 않는다
+- `MISSING`(종료 코드 1)이면 Step 3을 키 없이 마친 뒤, 사용자가 키를 직접 넣게 안내한다. 키를 채팅창에 붙여 넣게 하지 않는다
+  - `claude` 명령이 있으면: 사용자가 별도 터미널에서 아래를 직접 실행한다(Claude Code 대화창의 `!`로 실행하지 않는다. 대화 기록에 남는다). Claude는 경로까지 채운 명령을 주고, 키는 사용자가 입력 칸에만 친다. 명령 줄에 키를 직접 쓰지 않는다(셸 기록에 남는다). 첫 줄 `read -rs LAW_OC`는 입력 칸 없이 기다리므로 키를 치고 Enter를 누른다(화면에 안 보이고 셸 기록에 남지 않는다)
+  ```
+  read -rs LAW_OC
+  claude mcp remove --scope user lawkit; claude mcp add --scope user lawkit -e "LAW_OC=$LAW_OC" -e PYTHONUTF8=1 -- python3 <lawkit 폴더 절대경로>/lawkit.py --mcp
+  unset LAW_OC
+  ```
+  Windows PowerShell은 `$k = [Net.NetworkCredential]::new('', (Read-Host 'LAW_OC' -AsSecureString)).Password`로 받고(입력은 `*`로 보이고 기록에 남지 않는다) `claude mcp remove --scope user lawkit; claude mcp add --scope user lawkit -e "LAW_OC=$k" -e PYTHONUTF8=1 -- python <lawkit 폴더 절대경로>\lawkit.py --mcp` 뒤 `Remove-Variable k`. npm으로 설치한 claude면 PowerShell에서 `claude` 대신 `claude.cmd`로 부른다(`claude`로 부르면 `--`가 빠진다)
+  - 없으면: 사용자가 편집기로 설정 파일을 열어 lawkit 항목의 `env`에 `"LAW_OC": "<키>"`를 직접 넣는다
 
-**Step 3. MCP 등록**
+**Step 3. MCP 등록 (키 없이)**
 - `claude` 명령이 있으면:
   ```
-  claude mcp add --scope user lawkit -e LAW_OC=<키> -e PYTHONUTF8=1 -- python <lawkit 폴더 절대경로>/lawkit.py --mcp
+  claude mcp add --scope user lawkit -e PYTHONUTF8=1 -- python <lawkit 폴더 절대경로>/lawkit.py --mcp
   ```
   (macOS·Linux는 `python3`)
-- 없으면(데스크톱 앱만 쓰는 경우) `~/.claude.json`을 백업한 뒤 JSON으로 읽어 최상위 `mcpServers`에 아래 항목만 더하고 저장한다(문자열 이어 붙이기 금지)
+- 없으면(데스크톱 앱만 쓰는 경우) `~/.claude.json`을 JSON으로 읽어 최상위 `mcpServers`에 아래 항목만 더하고 저장한다(문자열 이어 붙이기 금지, 임시 파일에 쓴 뒤 바꿔치기). 파일의 다른 항목은 화면에 띄우지 않는다. 백업 파일을 만들었으면 검증 뒤 지운다(백업에도 다른 MCP의 키가 들어 있다)
   ```json
-  "lawkit": {"type": "stdio", "command": "python", "args": ["<lawkit 폴더 절대경로>/lawkit.py", "--mcp"], "env": {"LAW_OC": "<키>", "PYTHONUTF8": "1"}}
+  "lawkit": {"type": "stdio", "command": "python", "args": ["<lawkit 폴더 절대경로>/lawkit.py", "--mcp"], "env": {"PYTHONUTF8": "1"}}
   ```
+- 업데이트라면 등록은 그대로 둔다. 예전 설치 때 넣은 `LAW_OC`가 lawkit 항목에 있어도 그대로 동작한다
 
 **Step 4. 검증**
-- 환경변수 `LAW_OC`를 넣고 `python <lawkit 폴더>/lawkit.py --selftest` → 마지막 줄 `selftest OK`. 네트워크가 막혀 있으면 오프라인 검사만 돌고 `SKIP`이 찍힌다(실패 아님)
+- `python <lawkit 폴더>/lawkit.py --selftest` → 마지막 줄 `selftest OK`. 네트워크가 막혀 있으면 오프라인 검사만 돌고 `SKIP`이 찍힌다(실패 아님). Step 2에서 `MISSING`이었으면 사용자가 키를 넣은 뒤에 한다
 - "앱(또는 Claude Code)을 완전히 종료했다가 다시 켜면 lawkit 도구가 잡힙니다"라고 안내하고 끝낸다
 
 ---

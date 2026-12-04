@@ -32,7 +32,8 @@ korean-law MCP와 함께 쓰는 보완 도구다. 세무 검토에서 자주 막
        python lawkit.py ordin "서울특별시 시세 감면 조례" 제3조 [--efyd 20200601] [--ordin-id ID]   (조 생략 시 목차)
        python lawkit.py ordin-versions "서울특별시 시세 감면 조례"
        python lawkit.py --selftest                   (오프라인 단위검사 → 네트워크 preflight → 실 API 6건)
-인증키: 환경변수 LAW_OC. 없으면 ~/.claude.json 의 mcpServers.korean-law.env.LAW_OC 를 읽는다.
+인증키: 환경변수 LAW_OC. 없으면 ~/.claude.json, Claude 데스크톱 앱 설정(claude_desktop_config.json)의 korean-law·lawkit 항목(사용자·기본 범위)을 읽는다.
+찾았는지는 python lawkit.py --check-key (키 값은 출력하지 않음, 종료 코드 0=있음 1=없음).
 """
 import json, os, re, sys, time, sqlite3, hashlib, urllib.request, urllib.parse, argparse, pathlib, threading
 from concurrent.futures import ThreadPoolExecutor
@@ -54,50 +55,128 @@ class ConfigError(Exception):
     pass
 
 
-def _oc():
+_OC_MEMO = {}
+
+
+def _desktop_config():
+    """Claude 데스크톱 앱 설정 파일 경로."""
+    if os.name == "nt":
+        base = os.environ.get("APPDATA")
+        return pathlib.Path(base) / "Claude" / "claude_desktop_config.json" if base else None
+    if sys.platform == "darwin":
+        return pathlib.Path.home() / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+    return pathlib.Path.home() / ".config" / "Claude" / "claude_desktop_config.json"
+
+
+def _oc_from_config(d):
+    """설정 JSON에서 (인증키, 항목 이름). 최상위 mcpServers(사용자 범위·데스크톱 앱) → projects.*.mcpServers(기본 local 범위) 순서로,
+    korean-law·lawkit 항목의 env.LAW_OC를 본다. '${…}' 자리표시는 값이 아니므로 건너뛴다. 형식이 달라도 예외를 내지 않는다."""
+    if not isinstance(d, dict):
+        return None, None
+    projects = d.get("projects")
+    scopes = [d.get("mcpServers")] + ([v.get("mcpServers") for v in projects.values() if isinstance(v, dict)] if isinstance(projects, dict) else [])
+    for servers in scopes:
+        if not isinstance(servers, dict):
+            continue
+        for name in ("korean-law", "lawkit"):
+            s = servers.get(name)
+            env = s.get("env") if isinstance(s, dict) else None
+            oc = env.get("LAW_OC") if isinstance(env, dict) else None
+            if isinstance(oc, str) and oc and not oc.startswith("${"):
+                return oc, name
+    return None, None
+
+
+def _oc_source():
+    """(인증키, 찾은 곳). 환경변수 LAW_OC → ~/.claude.json → 데스크톱 앱 설정 순서(설정 안에서는 _oc_from_config 순서).
+    설치 때 키를 옮겨 적지 않게 하려는 것이다(옮기면 대화 기록·셸 기록에 키가 남는다). 찾으면 프로세스 안에서 기억한다.
+    lawkit 항목도 보는 것은, 키를 lawkit 등록에만 넣은 사용자의 터미널 --check-key·--selftest가 키를 못 찾지 않게 하려는 것이다."""
     oc = os.environ.get("LAW_OC")
     if oc:
-        return oc
-    p = pathlib.Path.home() / ".claude.json"
-    try:
-        oc = json.load(open(p, encoding="utf-8"))["mcpServers"]["korean-law"]["env"]["LAW_OC"]
+        return oc, "환경변수 LAW_OC"
+    if "oc" in _OC_MEMO:
+        return _OC_MEMO["oc"], _OC_MEMO["src"]
+    if time.time() - _OC_MEMO.get("miss", -1e9) < 60:  # 없다는 결과도 1분 기억(가릴 때마다 설정 파일을 다시 읽지 않게)
+        return None, None
+    for p in (pathlib.Path.home() / ".claude.json", _desktop_config()):
+        if p is None:
+            continue
+        try:
+            with open(p, encoding="utf-8") as f:
+                oc, name = _oc_from_config(json.load(f))
+        except Exception:
+            continue
         if oc:
-            return oc
-    except Exception:
-        pass
-    raise ConfigError("LAW_OC 환경변수가 필요합니다(법제처 Open API 인증키). 설정 후 다시 실행.")
+            _OC_MEMO.update(oc=oc, src=f"{p}의 {name}")
+            return oc, _OC_MEMO["src"]
+    _OC_MEMO["miss"] = time.time()
+    return None, None
+
+
+def _oc():
+    oc, _ = _oc_source()
+    if oc:
+        return oc
+    raise ConfigError("LAW_OC 환경변수가 필요합니다(법제처 Open API 인증키). korean-law를 먼저 설치하거나 LAW_OC를 설정한 뒤 다시 실행.")
 
 
 # ---------- HTTP + cache ----------
 _CACHE_SCRUB = {"done": False, "lock": threading.Lock()}
 
 
+def _private(p, mode):
+    """macOS·Linux에서 캐시 폴더·파일을 본인만 읽게 한다(Windows는 ACL이라 건드리지 않음)."""
+    if os.name != "nt":
+        try:
+            os.chmod(p, mode)
+        except OSError:
+            pass
+
+
 def _db():
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     con = sqlite3.connect(CACHE_DIR / "cache.sqlite", timeout=30)  # 병렬 조회 중 쓰기 잠금 대기
     con.execute("CREATE TABLE IF NOT EXISTS c (k TEXT PRIMARY KEY, t REAL, v TEXT)")
     if not _CACHE_SCRUB["done"]:
         with _CACHE_SCRUB["lock"]:
             if not _CACHE_SCRUB["done"]:
+                _private(CACHE_DIR, 0o700)
+                _private(CACHE_DIR / "cache.sqlite", 0o600)
                 _scrub_cache(con)
                 _CACHE_SCRUB["done"] = True
     return con
 
 
 def _scrub_cache(con):
-    """캐시에 남은 'OC=<키>'를 가린다. 마지막으로 가린 때(meta oc_scrub_t, 1분 여유) 뒤에 쓴 행만 다시 본다.
-    0.3.0 전 버전이 같은 캐시를 계속 쓰더라도 다음 실행 때 가려진다.
-    2026-12-04 실측: 0.2.1 캐시(WSL 4,892행 중 391행, Windows 1,380행 중 155행)에 법령상세링크·자치법규상세링크로 키가 남아 있었다."""
+    """캐시에 남은 인증키를 가린다. 하루에 한 번은 캐시 전체를, 그 사이에는 마지막으로 가린 때(1분 여유) 뒤에 쓴 행만 본다.
+    0.3.0 전 버전이 같은 캐시를 계속 쓰거나 다른 기계의 캐시를 옮겨 와도 가려진다. 캐시에서 꺼낼 때도 따로 가린다(_get).
+    2026-12-04 실측: 0.2.1 캐시(WSL 4,892행 중 391행, Windows 1,380행 중 155행)에 법령상세링크·자치법규상세링크로 키가 남아 있었다.
+    2026-12-05 실측: WSL 캐시 295MB 전체 검사 약 0.7초(0.3.1 1차). 미리 거르는 조건을 OC·oc·Oc·oC로 넓힌 뒤 306MB 합성 캐시 약 3초(독립 리뷰 실측). 하루 한 번이다."""
     con.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
     con.execute("CREATE INDEX IF NOT EXISTS c_t ON c (t)")
-    row = con.execute("SELECT v FROM meta WHERE k='oc_scrub_t'").fetchone()
-    since, start = (float(row[0]) if row else -1.0), time.time()
-    for (k,) in con.execute("SELECT k FROM c WHERE t >= ? AND instr(v, 'OC=') > 0", (since,)).fetchall():
+    meta = dict(con.execute("SELECT k, v FROM meta WHERE k IN ('oc_scrub_t', 'oc_full_t')").fetchall())
+    start = time.time()
+
+    def meta_t(name):  # 미래 시각(시계 오류·오염)이면 없는 것으로 본다
+        try:
+            t = float(meta.get(name, -1.0))
+        except (TypeError, ValueError):  # NULL·글자
+            return -1.0
+        return t if t <= start + 300 else -1.0
+
+    full = start - meta_t("oc_full_t") > 86400
+    since = -1.0 if full else meta_t("oc_scrub_t")
+    known = _known_oc() or "\uffff-no-key-\uffff"
+    rows = con.execute("SELECT k FROM c WHERE t >= ? AND (instr(v, 'OC') > 0 OR instr(v, 'oc') > 0 OR instr(v, 'Oc') > 0"
+                       " OR instr(v, 'oC') > 0 OR instr(v, ?) > 0)", (since, known)).fetchall()
+    for (k,) in rows:
         (v,) = con.execute("SELECT v FROM c WHERE k=?", (k,)).fetchone()
         nv = _scrub_oc(v)
         if nv != v:
             con.execute("UPDATE c SET v=? WHERE k=?", (nv, k))
     con.execute("REPLACE INTO meta VALUES ('oc_scrub_t', ?)", (repr(start - 60),))
+    if full:
+        con.execute("REPLACE INTO meta VALUES ('oc_full_t', ?)", (repr(start),))
     con.commit()
 
 
@@ -108,8 +187,84 @@ def _unit_cache_scrub():
     _scrub_cache(con)
     first = dict(con.execute("SELECT k, v FROM c")) == {"a": '{"u":"x?OC=***&y"}', "b": '{"u":"none"}'}
     con.execute("INSERT INTO c VALUES ('c', ?, '{\"u\":\"z?OC=ab12\"}')", (time.time(),))  # 옛 버전이 그 뒤에 다시 씀
+    con.execute("INSERT INTO c VALUES ('d', 0, '{\"u\":\"w?oc=ab12\"}')")  # 옛 시각으로 옮겨 온 행: 다음 전체 검사 때
     _scrub_cache(con)
-    return first and con.execute("SELECT v FROM c WHERE k='c'").fetchone()[0] == '{"u":"z?OC=***"}'
+    second = dict(con.execute("SELECT k, v FROM c WHERE k IN ('c', 'd')")) == {"c": '{"u":"z?OC=***"}', "d": '{"u":"w?oc=ab12"}'}
+    con.execute("REPLACE INTO meta VALUES ('oc_full_t', '0')")  # 하루가 지남
+    _scrub_cache(con)
+    return first and second and con.execute("SELECT v FROM c WHERE k='d'").fetchone()[0] == '{"u":"w?oc=***"}'
+
+
+def _unit_read_scrub():
+    """캐시에서 꺼낸 값도 가리고, 시각이 미래인 행은 쓰지 않는다."""
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE c (k TEXT PRIMARY KEY, t REAL, v TEXT)")
+    public = _public_url("x.do", {"a": "1"})
+    con.execute("INSERT INTO c VALUES (?, ?, ?)", (hashlib.sha1(public.encode()).hexdigest(), time.time(), '{"u":"y?OC=ab12&z"}'))
+    g = globals()
+    old = g["_db"]
+    g["_db"] = lambda: con
+    try:
+        d, _ = _get("x.do", {"a": "1"}, 3600)
+    finally:
+        g["_db"] = old
+    return d == {"u": "y?OC=***&z"} and not _fresh(time.time() + 86400, 3650 * 86400) and _fresh(time.time() - 10, 3600)
+
+
+def _unit_known_oc():
+    """키 글자 가림: 숫자만인 키는 안 씀, 단어 속 키는 그대로, 인코딩 뒤 키는 가림, 바꾼 뒤 JSON이 깨지면 그 치환은 취소."""
+    old = os.environ.get("LAW_OC")
+    try:
+        os.environ["LAW_OC"] = "20240101"
+        digit = _known_oc() is None and _scrub_oc('{"d":"20240101"}') == '{"d":"20240101"}'
+        os.environ["LAW_OC"] = "abcd1234"
+        bound = (_scrub_oc('{"a":"xabcd1234y","b":"abcd1234","c":"%3Dabcd1234","e":"\\u003dabcd1234","f":"%25253Dabcd1234"}')
+                 == '{"a":"xabcd1234y","b":"***","c":"%3D***","e":"\\u003d***","f":"%25253D***"}')
+        os.environ["LAW_OC"] = 'ab":"cd123'
+        revert = _scrub_oc('{"ab":"cd123"}') == '{"ab":"cd123"}'
+        return digit and bound and revert
+    finally:
+        if old is None:
+            os.environ.pop("LAW_OC", None)
+        else:
+            os.environ["LAW_OC"] = old
+
+
+def _unit_meta_scrub():
+    """meta 시각이 미래·NULL·글자여도 전체 검사가 돌고 멈추지 않는다."""
+    ok = True
+    for bad in (str(time.time() + 10 * 86400), None, "abc"):
+        con = sqlite3.connect(":memory:")
+        con.execute("CREATE TABLE c (k TEXT PRIMARY KEY, t REAL, v TEXT)")
+        con.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
+        con.execute("INSERT INTO c VALUES ('a', 0, ?)", ('{"u":"x?OC=ab12&y"}',))
+        con.executemany("INSERT INTO meta VALUES (?, ?)", [("oc_full_t", bad), ("oc_scrub_t", bad)])
+        _scrub_cache(con)
+        ok = ok and con.execute("SELECT v FROM c WHERE k='a'").fetchone()[0] == '{"u":"x?OC=***&y"}'
+    return ok
+
+
+def _unit_read_bad_json():
+    """캐시 행이 JSON이 아니면 그 행을 쓰지 않고 다시 받아 가린 값으로 바꿔 둔다(네트워크는 가짜)."""
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE c (k TEXT PRIMARY KEY, t REAL, v TEXT)")
+    public = _public_url("y.do", {"a": "1"})
+    con.execute("INSERT INTO c VALUES (?, ?, ?)", (hashlib.sha1(public.encode()).hexdigest(), time.time(), '{"broken'))
+
+    class _Resp:
+        def read(self):
+            return b'{"ok":1,"l":"z?OC=ab12&q"}'
+
+    g = globals()
+    old_db, old_oc, old_open = g["_db"], g["_oc"], urllib.request.urlopen
+    g["_db"], g["_oc"] = (lambda: con), (lambda: "FAKEKEY_UNIT")
+    urllib.request.urlopen = lambda url, timeout=None: _Resp()
+    try:
+        d, _ = _get("y.do", {"a": "1"}, 3600)
+    finally:
+        g["_db"], g["_oc"] = old_db, old_oc
+        urllib.request.urlopen = old_open
+    return d == {"ok": 1, "l": "z?OC=***&q"} and json.loads(con.execute("SELECT v FROM c").fetchone()[0]) == d
 
 
 def _public_url(path, params):
@@ -117,13 +272,42 @@ def _public_url(path, params):
     return API + path + "?" + urllib.parse.urlencode(dict(params, type="JSON"))
 
 
-_OC_IN_TEXT = re.compile(r"(?<![A-Za-z0-9_])OC=(?!\*\*\*)[^&\"'\s<>\\]+")
+_OC_IN_TEXT = re.compile(r"(?:(?<![A-Za-z0-9_%])|(?<=%[0-9A-Fa-f]{2})|(?<=%25[0-9A-Fa-f]{2})|(?<=%2525[0-9A-Fa-f]{2})|(?<=\\u00[0-9A-Fa-f]{2}))(?P<pre>(?i:OC(?:=|%3D|%253D|%25253D|\\u003d)))(?!\*\*\*(?:$|[&\"'\s<>\\]|%26|%2526|%252526))(?P<val>(?:(?!%26|%2526|%252526)(?:[^&\"'\s<>\\]|\\u00(?!26)[0-9A-Fa-f]{2}|\\/))+)")
+_OC_JSON = re.compile(r'(?P<pre>"(?i:OC)"\s*:\s*)(?:"(?!\*\*\*")(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)')
+_KEY_BEFORE = r"(?:(?<![A-Za-z0-9])|(?<=%[0-9A-Fa-f]{2})|(?<=%25[0-9A-Fa-f]{2})|(?<=%2525[0-9A-Fa-f]{2})|(?<=\\u00[0-9A-Fa-f]{2}))"
+
+
+def _known_oc():
+    """이미 알고 있는 인증키. 8자 이상이고 숫자만이 아닐 때만(짧거나 날짜·숫자 같은 키는 본문 글자와 겹칠 수 있어서). 없으면 None. 예외를 내지 않는다."""
+    oc, _ = _oc_source()
+    return oc if oc and len(oc) >= 8 and not oc.isdigit() else None
 
 
 def _scrub_oc(raw):
-    """응답 원문 속 'OC=<값>'(법령상세링크·자치법규상세링크 등)을 'OC=***'로 바꾼다. 'OC=' 뒤만 바꾸고 키 글자 단독은 건드리지 않는다
-    (본문에 같은 글자가 있을 수 있어서). 2026-12-04 실측: 바꾸기 전 캐시 28행에 법령상세링크 2,156곳·자치법규상세링크 143곳."""
-    return _OC_IN_TEXT.sub("OC=***", raw)
+    """응답 원문 속 인증키를 가린다. 'OC=<값>'(대소문자, &·%XX·%25XX·\\u00XX 뒤, OC%3D·OC%253D·OC%25253D 꼴 포함)과 JSON 필드 "OC":<값>을 '***'로 바꾸고,
+    0.3.0이 덜 가린 'OC=***%40…'도 마저 가린다. 키 값을 알면(8자 이상, 숫자만이 아님) 키 글자도 바꾸는데, 앞이 영숫자(인코딩 %XX·\\u00XX 끝은 예외)이거나
+    뒤가 영숫자면 단어 속 글자로 보고 두며, 바꾼 뒤 JSON이 깨지면 그 치환은 하지 않는다.
+    2026-12-04 실측: 바꾸기 전 캐시 28행에 법령상세링크 2,156곳·자치법규상세링크 143곳. 2026-12-05 보안 리뷰 1~3차 반영."""
+    k = _known_oc()
+    has_oc = "OC" in raw or "oc" in raw or "Oc" in raw or "oC" in raw
+    if not has_oc and not (k and k in raw):
+        return raw
+    out = _OC_JSON.sub(lambda m: m.group("pre") + '"***"', _OC_IN_TEXT.sub(lambda m: m.group("pre") + "***", raw)) if has_oc else raw
+    if k and k in out:
+        new = re.sub(_KEY_BEFORE + re.escape(k) + r"(?![A-Za-z0-9])", "***", out)
+        if new != out and out.lstrip()[:1] in ("{", "["):
+            try:
+                json.loads(new)
+            except ValueError:
+                new = out
+        out = new
+    return out
+
+
+def _fresh(t, ttl):
+    """캐시 행을 쓸 수 있나. 시각이 미래(5분 넘게)인 행은 오염으로 보고 쓰지 않는다."""
+    now = time.time()
+    return t <= now + 300 and now - t < ttl
 
 
 def _get(path, params, ttl, refresh=False, valid=None):
@@ -134,9 +318,19 @@ def _get(path, params, ttl, refresh=False, valid=None):
     con = _db()
     if not refresh:
         row = con.execute("SELECT t, v FROM c WHERE k=?", (key,)).fetchone()
-        if row and time.time() - row[0] < ttl:
-            cached = json.loads(row[1])
-            if valid is None or valid(cached):
+        if row and _fresh(row[0], ttl):
+            text = _scrub_oc(row[1])
+            try:
+                cached = json.loads(text)
+            except ValueError:
+                cached = None
+            if cached is not None and text != row[1]:  # 옛 버전이 실행 중에 쓴 행
+                try:
+                    con.execute("UPDATE c SET v=? WHERE k=? AND v=?", (text, key, row[1]))
+                    con.commit()
+                except sqlite3.Error:
+                    pass
+            if cached is not None and (valid is None or valid(cached)):
                 return cached, public
     oc = _oc()
     url = API + path + "?" + urllib.parse.urlencode(dict(params, OC=oc, type="JSON"))
@@ -503,7 +697,7 @@ def law_addenda(name, keywords=None, require=None, last=None, limit=20, max_char
     else:
         info = find_law(name, refresh)
         selection = 'current_display_publication'
-    d, url = _get("lawService.do", dict(target="law", MST=info["mst"]), TTL_LAW, refresh)
+    d, url = _get("lawService.do", dict(target="law", MST=info["mst"]), TTL_LAW, refresh, valid=_has_basic_info)
     law = d.get('법령') if isinstance(d, dict) else None
     basic = law.get('기본정보') if isinstance(law, dict) else None
     expected = {'법령명_한글': name, '공포일자': info.get('pubDate'), '공포번호': info.get('pubNo')}
@@ -1913,9 +2107,10 @@ def nts_doc(dcm_id, refresh=False):
     """예규 1건의 본문(요지·회신·질의내용 전문). 응답 원문을 ~/.cache/lawkit/nts/<id>.json 에 보관해 다시 받지 않는다"""
     if not re.fullmatch(r"[0-9]{6,24}", str(dcm_id)):
         raise ValueError(f"ntstDcmId 형식 오류: {dcm_id}")
-    NTS_CACHE.mkdir(parents=True, exist_ok=True)
+    NTS_CACHE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _private(NTS_CACHE, 0o700)
     f = NTS_CACHE / f"{dcm_id}.json"
-    if f.exists() and not refresh:
+    if f.exists() and not f.is_symlink() and not refresh:
         with f.open(encoding="utf-8") as cached:
             res = json.load(cached)
     else:
@@ -1932,9 +2127,16 @@ def nts_doc(dcm_id, refresh=False):
         raise LookupError(f"예규 본문 조회 실패({res.get('status')}): ntstDcmId={dcm_id}")
     if not isinstance(v, dict) or str(v.get("ntstDcmId", "")) != str(dcm_id):
         raise LookupError("예규 본문 요청·반환 식별자 불일치; 원문 확인 필요")
-    if not f.exists() or refresh:
-        with f.open("w", encoding="utf-8") as cached:
-            json.dump(res, cached, ensure_ascii=False)
+    if not f.exists() or f.is_symlink() or refresh:
+        tmp = f.with_name(f".{f.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as cached:
+                json.dump(res, cached, ensure_ascii=False)
+            _private(tmp, 0o600)
+            os.replace(tmp, f)  # 링크면 링크 자체를 바꾼다
+        finally:
+            if tmp.exists():
+                tmp.unlink()
     q = "\n".join(_nts_strip(e.get("dcmFleByte")) for e in (d.get("dcmHwpEditorDVOList") or []) if "<html" in (e.get("dcmFleByte") or ""))
     return dict(id=str(dcm_id), no=v.get("ntstDcmDscmCntn") or "", title=v.get("ntstDcmTtl") or "", date=v.get("ntstDcmRgtDt") or "",
                 gist=_nts_strip(v.get("ntstDcmGistCntn")), reply=_nts_strip(v.get("ntstDcmCntn")), query_text=q,
@@ -1952,9 +2154,97 @@ def _nts_section(text, heads, stops, n):
     return ""
 
 
+_PACK_MARK = "<!-- lawkit nts_pack -->"
+_WIN_DEVICE = re.compile(r"(?i)^(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3]|conin\$|conout\$)(\..*)?$")
+_SHORT_NAME = re.compile(r"[A-Za-z0-9_$!#%&'()@^{}~-]{1,7}~[0-9]{1,7}(?:\.[A-Za-z0-9_$!#%&'()@^{}~-]{0,3})?")  # Windows 8.3 짧은 이름 꼴
+_AGENT_FILES = {"claude.md", "claude.local.md", "agents.md", "gemini.md"}  # 에이전트가 자동으로 읽는 지시 파일
+
+
+def _pack_path_bad(p):
+    """경로 p가 nts_pack 결과로 쓰면 안 되는 곳이면 이유, 아니면 None. 파일 시스템에 접근하지 않는다."""
+    s = str(p)
+    if re.match(r"^[\\\\/]{2}", s) or p.drive.startswith(("\\\\", "//")):
+        return "out에 네트워크 경로(\\\\host·//host)는 쓸 수 없음"
+    parts = p.parts[1:]
+    if ".." in parts or any(x.startswith(".") and x != "." for x in parts):
+        return "out에 '..'이나 숨김 폴더·파일(.으로 시작)은 쓸 수 없음"
+    if any(_SHORT_NAME.fullmatch(x) and len(x.split(".")[0]) <= 8 for x in parts):
+        return "out에 Windows 짧은 이름(CLAUDE~1 꼴)은 쓸 수 없음. 폴더·파일 전체 이름을 쓸 것"
+    if p.name.lower() in _AGENT_FILES:
+        return "out에 에이전트 지시 파일 이름(CLAUDE.md·AGENTS.md 등)은 쓸 수 없음. 다른 이름을 쓸 것"
+    if any(re.search(r'[:?*"<>|]', x) for x in parts):
+        return "out의 폴더·파일 이름에 : ? * \" < > | 는 쓸 수 없음"
+    if any(_WIN_DEVICE.match(x.split(".")[0].rstrip(" ")) for x in parts) or s.replace("\\", "/").startswith(("/dev/", "/proc/", "/sys/")):
+        return "out에 장치 경로는 쓸 수 없음"
+    return None
+
+
+def _pack_out(out):
+    """nts_pack 결과 파일 경로 검사. MCP 인자로 받는 경로라, 모델이 지시를 잘못 따라도 엉뚱한 파일을 덮어쓰지 않게 한다(2026-12-05 보안 리뷰 1·2차).
+    .md만, 이미 있는 폴더 안에만 쓴다. 네트워크(구분자를 섞은 UNC 포함)·숨김 폴더(.claude·.ssh 등)·'..'·짧은 이름(~1)·장치·':' 경로는
+    파일 시스템에 닿기 전에 거부하고, 실제 경로(링크·짧은 이름을 푼 것)로 한 번 더 본다. 이미 있는 파일은 nts_pack이 만든 것(첫 줄 표시)만 덮어쓴다."""
+    s = str(out or "").strip()
+    if not s.lower().endswith(".md"):
+        raise ValueError("out은 .md 파일 경로여야 함")
+    if re.match(r"^[\\\\/]{2}", s) or re.match(r"(?i)^[a-z][a-z0-9+.-]+:[\\\\/]{2}", s):
+        raise ValueError("out에 네트워크 경로(\\\\host·//host·URL)는 쓸 수 없음")
+    p = pathlib.Path(s).expanduser()
+    if not p.is_absolute():
+        p = pathlib.Path.cwd() / p
+    why = _pack_path_bad(p)
+    if why is None:  # Windows는 resolve가 짧은 이름을 풀고, 링크 폴더는 가리키는 곳으로 바뀐다
+        try:
+            real = p.parent.resolve(strict=True) / p.name
+        except (OSError, RuntimeError):
+            raise ValueError(f"out의 폴더가 없음: {p.parent} (폴더를 먼저 만들 것)")
+        why = _pack_path_bad(real)
+    if why:
+        raise ValueError(why)
+    if not real.parent.is_dir():
+        raise ValueError(f"out의 폴더가 없음: {p.parent} (폴더를 먼저 만들 것)")
+    if real.is_symlink() or (real.exists() and not real.is_file()):
+        raise ValueError("out이 일반 파일이 아님(링크·폴더 등)")
+    if real.exists():
+        with open(real, encoding="utf-8", errors="replace") as f:
+            if f.readline().rstrip("\r\n") != _PACK_MARK:
+                raise ValueError("out에 이미 다른 파일이 있음(nts_pack이 만든 파일만 덮어씀). 다른 이름을 쓸 것")
+    return real
+
+
+def _unit_pack_out():
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        root = pathlib.Path(d)
+        (root / "mine.md").write_text("내 메모", encoding="utf-8")
+        (root / "sub").mkdir()
+        (root / "CLAUDE~1").mkdir()
+        (root / ".hid").mkdir()
+        (root / "2024~2025").mkdir()
+        (root / "1~3월").mkdir()
+        bad = [str(root / "a.txt"), "\\\\host\\share\\a.md", "//host/share/a.md", "\\/host/share/a.md", "/\\host\\share\\a.md",
+               str(root / ".claude" / "a.md"), str(root / "sub" / ".." / "a.md"), str(root / "CLAUDE~1" / "a.md"), str(root / "x.txt:y.md"), str(root / "nul .md"), str(root / "COM1 .x.md"), str(root / "COM\u00b9.md"), str(root / "2024~2~1" / "a.md"), str(root / "CLAUDE.md"), str(root / "sub" / "AGENTS.md"),
+               str(root / "none" / "a.md"), str(root / "mine.md"), "/dev/stdout.md", str(root / "NUL.md"), "file://x/a.md"]
+        try:  # 링크 폴더로 숨김 폴더·장치에 닿는 경우(링크를 못 만드는 환경이면 건너뜀)
+            os.symlink(root / ".hid", root / "lnk", target_is_directory=True)
+            bad.append(str(root / "lnk" / "a.md"))
+            if os.name != "nt":
+                os.symlink("/dev", root / "devlink", target_is_directory=True)
+                bad.append(str(root / "devlink" / "shm" / "a.md"))
+        except (OSError, NotImplementedError):
+            pass
+        rejected = all(_raises(_pack_out, b) for b in bad)
+        allowed = not any(_raises(_pack_out, str(root / n / "a.md")) for n in ("2024~2025", "1~3월"))  # 8.3 꼴이 아닌 ~ 이름
+        target = root / "sub" / "pack.md"
+        r = nts_pack(["bad-id"], str(target))  # 형식 오류 id: 네트워크 없이 파일만 쓴다
+        first = target.read_text(encoding="utf-8").splitlines()[0] == _PACK_MARK and r["failed"]
+        nts_pack(["bad-id"], str(target))  # 자기가 만든 파일은 다시 덮어씀
+        return rejected and allowed and bool(first) and (root / "mine.md").read_text(encoding="utf-8") == "내 메모" and not list(root.rglob("*.tmp"))
+
+
 def nts_pack(ids, out, full=False, refresh=False):
     """예규 여러 건을 받아 파일 하나로 쓴다. full=False면 요약표(사실관계·질의요지·요지 앞부분, 후보 고르기용),
     full=True면 본문 전체(인용·리뷰어 공유용). 같은 예규는 캐시에서 즉시 나온다. 결과 파일 경로와 건별 성공 여부를 돌려준다."""
+    target = _pack_out(out)
     ids = [str(i) for i in dict.fromkeys(ids)]
     if not ids:
         raise ValueError("ids가 비었다")
@@ -1966,7 +2256,7 @@ def nts_pack(ids, out, full=False, refresh=False):
             docs.append(nts_doc(i, refresh))
         except Exception as e:
             fails.append(dict(id=i, error=f"{type(e).__name__}: {str(e)[:120]}"))
-    lines = []
+    lines = [_PACK_MARK]
     if full:
         lines.append(f"# 국세청 예규 본문 묶음 ({len(docs)}건)\n")
         for d in docs:
@@ -1982,9 +2272,14 @@ def nts_pack(ids, out, full=False, refresh=False):
                 fact = "(소제목 없음, 질의 앞부분) " + flat(d["query_text"], 350) if d["query_text"] else "(질의내용 전문 없음)"
             lines += [f"## {d['no']} ({d['date']})", f"- 제목: {d['title']}", f"- ntstDcmId: {d['id']}",
                       f"- 사실관계: {fact}", f"- 질의요지: {ask or '-'}", f"- 요지: {flat(d['gist'], 250)}", f"- 회신 앞부분: {flat(d['reply'], 250)}", "- 판정: ", ""]
-    pathlib.Path(out).parent.mkdir(parents=True, exist_ok=True)
-    pathlib.Path(out).write_text("\n".join(lines), encoding="utf-8")
-    return dict(out=str(out), mode="full" if full else "triage", ok=[d["id"] for d in docs], failed=fails)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text("\n".join(lines), encoding="utf-8")
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return dict(out=str(target), mode="full" if full else "triage", ok=[d["id"] for d in docs], failed=fails)
 
 
 # ---------- MCP (stdio JSON-RPC, 외부 라이브러리 없음) ----------
@@ -2037,7 +2332,7 @@ def _call(name, a):
         return ordin_versions(a["name"], r)
     if name == "ordin_article":
         return ordin_article(a["name"], a.get("jo"), a.get("efYd"), a.get("ordinId"), r)
-    raise ValueError("unknown tool " + str(name))
+    raise ValueError("unknown tool " + repr(name)[:100])
 
 
 def handle_rpc(line):
@@ -2054,7 +2349,7 @@ def handle_rpc(line):
     if method == "initialize":
         want = str(params.get("protocolVersion", ""))
         ver = want if want in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0]
-        return dict(jsonrpc="2.0", id=mid, result=dict(protocolVersion=ver, capabilities=dict(tools={}), serverInfo=dict(name="lawkit", version="0.3.0")))
+        return dict(jsonrpc="2.0", id=mid, result=dict(protocolVersion=ver, capabilities=dict(tools={}), serverInfo=dict(name="lawkit", version="0.3.1")))
     if mid is None or (isinstance(method, str) and method.startswith("notifications/")):
         return None
     if method == "tools/list":
@@ -2067,24 +2362,36 @@ def handle_rpc(line):
             return dict(jsonrpc="2.0", id=mid, result=dict(content=[dict(type="text", text=f"[lawkit 오류] {type(e).__name__}: {e}")], isError=True))
     if method == "ping":
         return dict(jsonrpc="2.0", id=mid, result={})
-    return dict(jsonrpc="2.0", id=mid, error=dict(code=-32601, message="method not found: " + str(method)))
+    return dict(jsonrpc="2.0", id=mid, error=dict(code=-32601, message="method not found: " + repr(method)[:100]))
 
 
 def serve_mcp():
-    for s in (sys.stdin, sys.stdout):
-        if hasattr(s, "reconfigure"):
-            s.reconfigure(encoding="utf-8")
+    # 잘못된 바이트·짝 없는 서로게이트가 와도 죽지 않게(2026-12-05 보안 리뷰: 한 줄로 서버가 멈췄다)
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
-        resp = handle_rpc(line)
+        try:
+            resp = handle_rpc(line)
+        except Exception as e:
+            resp = dict(jsonrpc="2.0", id=None, error=dict(code=-32603, message="internal error: " + type(e).__name__))
         if resp is not None:
             sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
             sys.stdout.flush()
 
 
 # ---------- selftest: 오프라인 단위검사 → 네트워크 preflight → 실 API ----------
+def _selftest_dir():
+    """selftest가 nts_pack 결과를 쓰는 곳(숨김 폴더인 캐시 폴더에는 nts_pack이 쓰지 않으므로 임시 폴더)."""
+    import tempfile
+    return pathlib.Path(tempfile.mkdtemp(prefix="lawkit_selftest_"))
+
+
+
 def _unit_checks():
     checks = [
         ("_jo 정상 경계", lambda: _jo("제1조") == "000100" and _jo("제100조의2") == "010002" and _jo("103의30") == "010330" and _jo("010330") == "010330"),
@@ -2097,7 +2404,20 @@ def _unit_checks():
         ("조례 판 건너뛰기는 자기 부칙(공포번호)의 시행 문구가 모두 기준일 뒤일 때만(김제·장수·순창·수원 모양)", _ordin_unit_skip),
         ("조례 조문번호 파싱(000402→제4조의2)", lambda: _ordin_no({"조문번호": ["000402", "000402"]}) == (4, 2) and _ordin_no({"조문번호": "12", "조문가지번호": "3"}) == (12, 3)),
         ("응답 속 OC=값 링크를 가림(키 단독 문자열·OC=***·TOC= 같은 본문은 그대로)", lambda: _scrub_oc('{"l":"/DRF/lawService.do?OC=ab12&target=law","t":"ab12","m":"?OC=***&x","n":"TOC=5mg"}') == '{"l":"/DRF/lawService.do?OC=***&target=law","t":"ab12","m":"?OC=***&x","n":"TOC=5mg"}'),
-        ("캐시의 OC=키 가림: 처음 열 때 전체, 그 뒤엔 새로 쓴 행(옛 버전이 다시 써도)", _unit_cache_scrub),
+        ("인코딩 앞뒤·이중 인코딩·JSON 숫자 꼴도 가림, 값 속 %는 %26에서만 끊음", lambda: _scrub_oc('%3FOC%3Dab12%26x \\u003fOC=ab12 OC%253Dab12%2526y {"OC":123} ?OC=ab%40cd&z %253FOC%253Dab12 {"OC":"a\\"b"}')
+            == '%3FOC%3D***%26x \\u003fOC=*** OC%253D***%2526y {"OC":"***"} ?OC=***&z %253FOC%253D*** {"OC":"***"}'),
+        ("소문자·인코딩·JSON 필드 꼴 OC도 가림(\\u0026OC=·oc=·OC%3D·%26OC%3D·\"OC\":)", lambda: _scrub_oc('a\\u0026OC=ab12\\u0026b oc=ab12& x?OC%3Dab12%26y z%26OC%3Dab12 {"OC":"ab12"} doc=1')
+            == 'a\\u0026OC=***\\u0026b oc=***& x?OC%3D***%26y z%26OC%3D*** {"OC":"***"} doc=1'),
+        ("캐시의 OC=키 가림: 처음 열 때 전체, 그 뒤엔 새로 쓴 행(옛 버전이 다시 써도), 하루에 한 번 전체", _unit_cache_scrub),
+        ("캐시에서 꺼낸 값도 가림, 시각이 미래인 캐시 행은 안 씀", _unit_read_scrub),
+        ("nts_pack 결과는 있는 폴더의 .md에만, 숨김·네트워크·장치 경로와 남의 파일 덮어쓰기는 거부", _unit_pack_out),
+        ("설정에서 인증키 찾기: korean-law·lawkit 항목, 사용자·기본(local) 범위, ${…} 자리표시와 형식 오류는 건너뜀", lambda: _oc_from_config({"mcpServers": {"lawkit": {"env": {"LAW_OC": "k1"}}}}) == ("k1", "lawkit")
+            and _oc_from_config({"mcpServers": {"korean-law": {"env": {"LAW_OC": "${LAW_OC}"}}}, "projects": {"/p": {"mcpServers": {"korean-law": {"env": {"LAW_OC": "k2"}}}}}}) == ("k2", "korean-law")
+            and _oc_from_config({"mcpServers": {"korean-law": "x", "lawkit": {"env": []}}, "projects": []}) == (None, None) and _oc_from_config([]) == (None, None)),
+        ("키 글자 가림: 숫자만인 키 제외, 단어 속 키는 그대로, 인코딩 뒤 키는 가림, JSON을 깨면 취소", _unit_known_oc),
+        ("0.3.0이 덜 가린 OC=***%40… 마저 가림, 값 속 JSON 이스케이프(\\u0046·\\/)도 가림, 지수 숫자 JSON 유지, 가린 값은 그대로", lambda: _scrub_oc('?OC=***%40cd&x {"OC":1e5} ?OC=***&y OC%3D***%26 ?OC=\\u0046ab12&z {"u":"?OC=ab\\/cd\\u0026q"}') == '?OC=***&x {"OC":"***"} ?OC=***&y OC%3D***%26 ?OC=***&z {"u":"?OC=***\\u0026q"}'),
+        ("meta 시각이 미래·NULL·글자여도 캐시 검사가 멈추지 않음", _unit_meta_scrub),
+        ("캐시 행이 JSON이 아니면 다시 받아 가린 값으로 바꿈", _unit_read_bad_json),
         ("공개 URL에 인증키 없음", lambda: "OC=" not in _public_url("lawService.do", dict(target="law", MST="1", JO="000100"))),
         ("MCP initialize 미지원 버전 협상", lambda: handle_rpc(json.dumps(dict(jsonrpc="2.0", id=1, method="initialize", params=dict(protocolVersion="2099-01-01"))))["result"]["protocolVersion"] == SUPPORTED_PROTOCOLS[0]),
         ("MCP parse error -32700", lambda: handle_rpc("{bad")["error"]["code"] == -32700),
@@ -2139,7 +2459,7 @@ def _live_checks():
         ("국세청 예규 본문 검색이 제목 검색보다 넓음(가지급금)", lambda: (lambda r: r["totals"]["body"] > r["totals"]["title"] > 0 and any("body" in i["matched"] and "title" not in i["matched"] for i in r["items"]) and all(i["ntstDcmId"] for i in r["items"]))(nts_search("가지급금", display=50))),
         ("예규 본문 검색 여러 단어 = AND(외국자회사 익금불산입 ≤ 외국자회사 단독)", lambda: (lambda r: isinstance(r["totals"]["body"], int) and 0 < r["totals"]["body"] <= r["totals"]["body_per_term"]["외국자회사"])(nts_search("외국자회사 익금불산입", scope="body"))),
         ("흔한 단어는 AND에서 빠지고 note에 남음(가지급금 642건)", lambda: "AND에서 뺌" in nts_search("가지급금 인정이자", scope="body")["note"]),
-        ("예규 요약표에 사실관계가 뽑힘(서면-2024-법규국조-3783)", lambda: "A법인은 해외소재 지주회사" in (lambda p: (nts_pack(["200000000000013380"], p), open(p, encoding="utf-8").read())[1])(str(CACHE_DIR / "selftest_triage.md"))),
+        ("예규 요약표에 사실관계가 뽑힘(서면-2024-법규국조-3783)", lambda: "A법인은 해외소재 지주회사" in (lambda p: (nts_pack(["200000000000013380"], p), open(p, encoding="utf-8").read())[1])(str(_selftest_dir() / "selftest_triage.md"))),
         ("조문 기준일 생략: 오늘까지 시행된 판의 시행일 본문", lambda: (lambda r: r["requestedDate"] == time.strftime("%Y%m%d") and r["efYd"] <= r["requestedDate"] and r["source_metadata_matched"] and "target=eflaw" in r["source"])(law_article("부가가치세법", "제60조"))),
         ("조례 기준일 판: 서울특별시 시세 감면 조례 2020-06-01 → 2019-09-26 시행판(일련번호 1409875)", lambda: (lambda r: r["mst"] == "1409875" and r["efYd"] == "20190926" and "시각장애인" in r["articles"][0]["text"])(ordin_article("서울특별시 시세 감면 조례", "제3조", "20200601"))),
         ("조례 판 목록: 옛 이름 판까지 한 ID로 묶음(서울 시세 감면 조례 50판 초과)", lambda: (lambda r: r["count"] > 50 and len(r["ids"]) == 1 and any(_ordin_norm(n) != _ordin_norm("서울특별시 시세 감면 조례") for n in r["ids"][0]["names"]))(ordin_versions("서울특별시 시세 감면 조례"))),
@@ -2160,7 +2480,7 @@ def _live_checks():
         ("부칙 조 제목 【】: 울산광역시 동구 구세 감면 조례 제2조 2009-12-20 → 2009-12-17 공포 판 건너뜀(부칙 2010-01-01)", lambda: (lambda r: r["mst"] == "675801")(ordin_article("울산광역시 동구 구세 감면 조례", "제2조", "20091220", "2100904"))),
         ("시행일자 99991231 판은 부칙 시행일로: 강남구 구세 감면 조례 2008-06-01 → 2008-05-09 공포 판", lambda: (lambda r: r["mst"] == "1044582" and r["efYd"] == "20080509")(ordin_article("서울특별시 강남구 구세 감면 조례", "제5조", "20080601", "2142464"))),
         ("조문번호 필드가 어긋난 판: 강남구 구세 감면 조례 2008-04-01 제5조 → 본문 머리 '제5조'", lambda: (lambda r: r["mst"] == "1044581" and r["articles"][0]["text"].startswith("제5조(노인복지시설"))(ordin_article("서울특별시 강남구 구세 감면 조례", "제5조", "20080401", "2142464"))),
-        ("캐시 전체에 OC=키 없음(0.3.0 전 버전이 쓴 행은 실행할 때마다 가림)", lambda: not any(_OC_IN_TEXT.search(v) for (v,) in _db().execute("SELECT v FROM c WHERE instr(v, 'OC=') > 0"))),
+        ("캐시 전체에 인증키 없음(0.3.0 전 버전이 쓴 행은 실행할 때 가림)", lambda: not any(_scrub_oc(v) != v for (v,) in _db().execute("SELECT v FROM c WHERE instr(v, 'OC') > 0 OR instr(v, 'oc') > 0 OR instr(v, 'Oc') > 0 OR instr(v, 'oC') > 0 OR instr(v, ?) > 0", (_known_oc() or "\uffff-no-key-\uffff",)))),
     ]
     ok = True
     for label, fn in checks:
@@ -2198,6 +2518,7 @@ def selftest():
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mcp", action="store_true"); ap.add_argument("--selftest", action="store_true"); ap.add_argument("--refresh", action="store_true")
+    ap.add_argument("--check-key", action="store_true", help="인증키를 찾을 수 있는지만 확인(값은 출력하지 않음)")
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("article"); p.add_argument("name"); p.add_argument("jo"); p.add_argument("--efyd")
     p = sub.add_parser("addenda"); p.add_argument("name"); p.add_argument("--grep", nargs="*"); p.add_argument("--require", nargs="*"); p.add_argument("--last", type=int); p.add_argument("--limit", type=int, default=20)
@@ -2213,6 +2534,12 @@ def main():
     a = ap.parse_args()
     if a.mcp:
         return serve_mcp()
+    if a.check_key:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
+        _, where = _oc_source()
+        print(f"FOUND 인증키 있음: {where}" if where else "MISSING 인증키 없음: LAW_OC 환경변수, ~/.claude.json, 데스크톱 앱 설정의 korean-law·lawkit 항목 모두 없음")
+        return 0 if where else 1
     if a.selftest:
         return selftest()
     if hasattr(sys.stdout, "reconfigure"):
