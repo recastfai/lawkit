@@ -32,7 +32,9 @@ korean-law MCP와 함께 쓰는 보완 도구다. 세무 검토에서 자주 막
        python lawkit.py ordin "서울특별시 시세 감면 조례" 제3조 [--efyd 20200601] [--ordin-id ID]   (조 생략 시 목차)
        python lawkit.py ordin-versions "서울특별시 시세 감면 조례"
        python lawkit.py --selftest                   (오프라인 단위검사 → 네트워크 preflight → 실 API 6건)
-인증키: 환경변수 LAW_OC. 없으면 ~/.claude.json, Claude 데스크톱 앱 설정(claude_desktop_config.json)의 korean-law·lawkit 항목(사용자·기본 범위)을 읽는다.
+인증키: 환경변수 LAW_OC. 없으면 ~/.claude.json, Claude 데스크톱 앱 설정(claude_desktop_config.json)의 korean-law·lawkit 항목(사용자·기본 범위)의 env를 읽고,
+그래도 없으면 Korean Law MCP 항목(이름이 달라도 korean-law-mcp 패키지나 mcp.gomdori.app/law·korean-law-mcp.fly.dev 주소를 가리키면)의
+env, apikey 등 헤더(공개 서버 주소일 때만), 주소의 ?oc=를 읽는다.
 찾았는지는 python lawkit.py --check-key (키 값은 출력하지 않음, 종료 코드 0=있음 1=없음).
 """
 import json, os, re, sys, time, sqlite3, hashlib, urllib.request, urllib.parse, argparse, pathlib, threading
@@ -68,48 +70,180 @@ def _desktop_config():
     return pathlib.Path.home() / ".config" / "Claude" / "claude_desktop_config.json"
 
 
-def _oc_from_config(d):
-    """설정 JSON에서 (인증키, 항목 이름). 최상위 mcpServers(사용자 범위·데스크톱 앱) → projects.*.mcpServers(기본 local 범위) 순서로,
-    korean-law·lawkit 항목의 env.LAW_OC를 본다. '${…}' 자리표시는 값이 아니므로 건너뛴다. 형식이 달라도 예외를 내지 않는다."""
+# Korean Law MCP 서버가 법제처 키로 받는 헤더. 서버(src/server/http-server.ts 300~314행, 2026-12-06 확인)가 보는 순서 그대로다.
+# Authorization은 빼었다: 직접 운영하는 서버에 MCP_AUTH_TOKEN을 켜면 그 헤더에 서버 접근 토큰이 들어가므로(docs/SELF-HOSTING.md), 법제처로 보내면 안 된다.
+_OC_HEADERS = ("apikey", "law_oc", "law-oc", "x-api-key", "x-law-oc")
+# 안내문 예시 값. 키가 아니다(법제처 가이드의 test, Korean Law MCP 안내문의 예시 등)
+_OC_EXAMPLES = {"honggildong", "test", "your_key", "your-key", "yourkey", "your-api-key", "your_api_key", "your_oc", "your_oc_key", "your-oc-key",
+                "api_key", "oc_key", "본인키", "내키", "발급받은키", "인증키"}
+
+
+def _oc_value(v, strict=True):
+    """키 후보 값 정리. 키가 아니면 빈 문자열: 빈 값, '$VAR'·'${…}' 자리표시, 안내문 예시 값.
+    strict(주소·헤더 값)면 공백·'<'·'>'·ASCII 밖 글자가 든 값('<본인키>', '발급받은 키')도 예시로 본다.
+    LAW_OC 환경변수·env 값은 사용자가 그 이름으로 직접 넣은 값이라 strict를 끈다(형식이 공식 문서에 없어 진짜 키를 막지 않으려고)."""
+    v = v.strip() if isinstance(v, str) else ""
+    if not v or v.startswith("$") or "${" in v or v.lower() in _OC_EXAMPLES:
+        return ""
+    if strict and (not v.isascii() or any(c.isspace() or c in "<>" for c in v)):
+        return ""
+    return v
+
+
+def _oc_in_url(u):
+    """주소 문자열의 oc 쿼리 값(이름 대소문자 무시, 처음 것). 없거나 주소가 깨졌으면 빈 문자열."""
+    if not isinstance(u, str) or "oc=" not in u.lower():
+        return ""
+    try:
+        pairs = urllib.parse.parse_qsl(urllib.parse.urlsplit(u.strip()).query)
+    except ValueError:
+        return ""
+    for k, v in pairs:
+        if k.lower() == "oc":
+            return _oc_value(v)
+    return ""
+
+
+def _oc_in_entry(s):
+    """MCP 항목 하나에서 (인증키, 찾은 방식). env의 LAW_OC → 헤더(_OC_HEADERS 순서. mcp-remote의 '--header 이름:값' 인자 포함, 공개 서버 항목만) → url·args 속 ?oc= 순서.
+    헤더를 주소보다 먼저 보는 것은 Korean Law MCP 서버 코드(header > URL query)를 따른 것이다. 원저자 README 「API 키 전달 방법 정리」 표는 주소를 위에 적었다."""
+    if not isinstance(s, dict):
+        return "", ""
+    env = s.get("env")
+    if isinstance(env, dict):
+        v = _oc_value(env.get("LAW_OC"), strict=False)
+        if v:
+            return v, "env"
+    args = s.get("args") if isinstance(s.get("args"), list) else []
+    hdr = {}
+    # 헤더는 항목이 Korean Law MCP 공개 서버(_kl_url)를 부를 때만 본다. 직접 운영 서버 앞에 게이트웨이(예: Kong key-auth, 기본 키 이름 apikey)를 두면
+    # 그 헤더에는 게이트웨이 키가 들어가므로 법제처로 보내면 안 된다(2026-12-06 리뷰). 직접 운영 항목은 env와 주소의 ?oc=만 본다.
+    if _kl_url(s.get("url")) or any(_kl_url(a) for a in args):
+        if isinstance(s.get("headers"), dict):
+            for k, v in s["headers"].items():
+                hdr.setdefault(str(k).strip().lower(), v)
+        for a, b in zip(args, args[1:]):
+            if a == "--header" and isinstance(b, str) and ":" in b:
+                k, v = b.split(":", 1)
+                hdr.setdefault(k.strip().lower(), v)
+    for k in _OC_HEADERS:
+        v = hdr.get(k)
+        m = re.fullmatch(r"\s*\$\{(\w+)\}\s*", v) if isinstance(v, str) else None
+        if m and isinstance(env, dict):  # mcp-remote 안내의 '--header 이름:${변수}' + 같은 항목 env 꼴
+            v = env.get(m.group(1))
+        v = _oc_value(v)
+        if v:
+            return v, "헤더"
+    for u in [s.get("url")] + args:
+        v = _oc_in_url(u)
+        if v:
+            return v, "주소"
+    return "", ""
+
+
+def _kl_url(u):
+    """Korean Law MCP 원격 주소인지: 호스트가 mcp.gomdori.app이고 경로가 /law(/…)이거나, 옛 주소 korean-law-mcp.fly.dev."""
+    if not isinstance(u, str) or "://" not in u:
+        return False
+    try:
+        p = urllib.parse.urlsplit(u.strip())
+        host = (p.hostname or "").lower()
+    except ValueError:
+        return False
+    if host == "korean-law-mcp.fly.dev":
+        return True
+    return host == "mcp.gomdori.app" and (p.path.rstrip("/") == "/law" or p.path.startswith("/law/"))
+
+
+def _kl_cmd(x):
+    """실행 명령·인자가 Korean Law MCP 패키지(korean-law-mcp)인지: 경로 끝 이름에서 .cmd·.exe·.ps1과 @버전을 뗀 값으로 본다."""
+    if not isinstance(x, str) or "://" in x:
+        return False
+    b = x.strip().replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+    for suf in (".cmd", ".exe", ".ps1"):
+        if b.endswith(suf):
+            b = b[: -len(suf)]
+    return b.split("@", 1)[0] == "korean-law-mcp"
+
+
+def _is_korean_law(name, s):
+    """Korean Law MCP나 lawkit 항목인지. 이름이 korean-law·lawkit이거나, url·args가 Korean Law MCP 원격 주소이거나, command·args가 Korean Law MCP 패키지이면 그렇다."""
+    if name in ("korean-law", "lawkit"):
+        return True
+    if not isinstance(s, dict):
+        return False
+    args = s.get("args") if isinstance(s.get("args"), list) else []
+    return _kl_url(s.get("url")) or _kl_cmd(s.get("command")) or any(_kl_url(a) or _kl_cmd(a) for a in args)
+
+
+def _oc_from_config(d, wide=None):
+    """설정 JSON에서 (인증키, 항목 이름). 형식이 달라도 예외를 내지 않는다.
+    wide=False: 0.3.2까지 보던 곳. 최상위 mcpServers(사용자 범위·데스크톱 앱) → projects.*.mcpServers(기본 local 범위) 순서로 korean-law → lawkit의 env.LAW_OC.
+    wide=True: 0.3.3에서 넓힌 곳. 같은 범위 순서로 korean-law → lawkit → 그 밖에 Korean Law MCP를 가리키는 항목(이름순)을 _oc_in_entry 순서로 본다.
+      env가 아닌 곳(헤더·주소)에서 찾으면 이름 뒤에 그 방식을 붙인다.
+    wide=None: False로 먼저 보고, 없을 때만 True로 본다.
+    0.3.3(2026-12-06): Korean Law MCP 원저자 안내가 원격 연결(주소 ?oc=·apikey 헤더) 위주로 바뀌어, 그렇게 등록한 사용자도 설치 때 키를 다시 넣지 않게 했다.
+    플러그인·claude.ai 커넥터에 넣은 키는 이 컴퓨터 설정 파일에 없으므로 찾지 않는다."""
     if not isinstance(d, dict):
         return None, None
+    if wide is None:
+        oc, name = _oc_from_config(d, False)
+        return (oc, name) if oc else _oc_from_config(d, True)
     projects = d.get("projects")
     scopes = [d.get("mcpServers")] + ([v.get("mcpServers") for v in projects.values() if isinstance(v, dict)] if isinstance(projects, dict) else [])
     for servers in scopes:
         if not isinstance(servers, dict):
             continue
-        for name in ("korean-law", "lawkit"):
+        if not wide:
+            for name in ("korean-law", "lawkit"):
+                s = servers.get(name)
+                env = s.get("env") if isinstance(s, dict) else None
+                oc = _oc_value(env.get("LAW_OC"), strict=False) if isinstance(env, dict) else ""
+                if oc:
+                    return oc, name
+            continue
+        first = [n for n in ("korean-law", "lawkit") if n in servers]
+        for name in first + sorted(n for n in servers if isinstance(n, str) and n not in first):
             s = servers.get(name)
-            env = s.get("env") if isinstance(s, dict) else None
-            oc = env.get("LAW_OC") if isinstance(env, dict) else None
-            oc = oc.strip() if isinstance(oc, str) else ""
-            if oc and not oc.startswith("$"):  # '${…}'·'$VAR' 자리표시는 값이 아니다
-                return oc, name
+            if not _is_korean_law(name, s):
+                continue
+            oc, how = _oc_in_entry(s)
+            if oc:
+                return oc, name if how == "env" else f"{name}({how})"
     return None, None
 
 
 def _oc_source():
-    """(인증키, 찾은 곳). 환경변수 LAW_OC → ~/.claude.json → 데스크톱 앱 설정 순서(설정 안에서는 _oc_from_config 순서).
+    """(인증키, 찾은 곳). 환경변수 LAW_OC → 설정 파일(~/.claude.json, 데스크톱 앱 설정).
+    설정 파일은 두 번 훑는다: 먼저 두 파일 모두에서 0.3.2까지 보던 곳(_oc_from_config wide=False)을, 없을 때만 넓힌 곳(wide=True)을 본다.
+    그래서 0.3.2가 찾던 키가 있으면 0.3.3도 같은 키를 쓴다.
     설치 때 키를 옮겨 적지 않게 하려는 것이다(옮기면 대화 기록·셸 기록에 키가 남는다). 찾으면 프로세스 안에서 기억한다.
     lawkit 항목도 보는 것은, 키를 lawkit 등록에만 넣은 사용자의 터미널 --check-key·--selftest가 키를 못 찾지 않게 하려는 것이다."""
-    oc = (os.environ.get("LAW_OC") or "").strip()
-    if oc and not oc.startswith("$"):
+    oc = _oc_value(os.environ.get("LAW_OC"), strict=False)
+    if oc:
         return oc, "환경변수 LAW_OC"
     if "oc" in _OC_MEMO:
         return _OC_MEMO["oc"], _OC_MEMO["src"]
     if time.time() - _OC_MEMO.get("miss", -1e9) < 60:  # 없다는 결과도 1분 기억(가릴 때마다 설정 파일을 다시 읽지 않게)
         return None, None
+    cfgs = []
     for p in (pathlib.Path.home() / ".claude.json", _desktop_config()):
         if p is None:
             continue
         try:
             with open(p, encoding="utf-8-sig") as f:  # 메모장 등이 붙인 BOM도 읽는다
-                oc, name = _oc_from_config(json.load(f))
+                cfgs.append((p, json.load(f)))
         except Exception:
             continue
-        if oc:
-            _OC_MEMO.update(oc=oc, src=f"{p}의 {name}")
-            return oc, _OC_MEMO["src"]
+    for wide in (False, True):
+        for p, d in cfgs:
+            try:
+                oc, name = _oc_from_config(d, wide)
+            except Exception:
+                continue
+            if oc:
+                _OC_MEMO.update(oc=oc, src=f"{p}의 {name}")
+                return oc, _OC_MEMO["src"]
     _OC_MEMO["miss"] = time.time()
     return None, None
 
@@ -118,7 +252,7 @@ def _oc():
     oc, _ = _oc_source()
     if oc:
         return oc
-    raise ConfigError("LAW_OC 환경변수가 필요합니다(법제처 Open API 인증키). korean-law를 먼저 설치하거나 LAW_OC를 설정한 뒤 다시 실행.")
+    raise ConfigError("법제처 인증키(LAW_OC)를 찾지 못했습니다. Korean Law MCP를 플러그인·claude.ai 커넥터로 쓰거나 키 없이 썼다면 키가 이 컴퓨터 설정에 없으니, lawkit README의 MISSING 안내대로 lawkit 등록에 키를 한 번 넣으세요. 키는 채팅창에 붙여 넣지 말고 사용자가 별도 터미널에서 넣습니다. 키가 없으면 https://open.law.go.kr 에서 발급받으세요. 확인: python lawkit.py --check-key")
 
 
 # ---------- HTTP + cache ----------
@@ -2354,7 +2488,7 @@ def handle_rpc(line):
     if method == "initialize":
         want = str(params.get("protocolVersion", ""))
         ver = want if want in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0]
-        return dict(jsonrpc="2.0", id=mid, result=dict(protocolVersion=ver, capabilities=dict(tools={}), serverInfo=dict(name="lawkit", version="0.3.2")))
+        return dict(jsonrpc="2.0", id=mid, result=dict(protocolVersion=ver, capabilities=dict(tools={}), serverInfo=dict(name="lawkit", version="0.3.3")))
     if mid is None or (isinstance(method, str) and method.startswith("notifications/")):
         return None
     if method == "tools/list":
@@ -2411,6 +2545,43 @@ def _cache_key_free():
     return not any(raw.search(v) for v in rows)
 
 
+def _unit_v033():
+    """0.3.3: Korean Law MCP를 주소(?oc=)·헤더로 등록했거나 이름을 다르게 등록해도 키를 찾는다.
+    안내문 예시·자리표시·다른 서버의 값·Authorization(직접 운영 서버의 접근 토큰일 수 있음)·직접 운영 서버 항목의 헤더(게이트웨이 키일 수 있음)는 키가 아니다. 0.3.2가 찾던 키가 있으면 그 키가 먼저다."""
+    f = _oc_from_config
+    G = "https://mcp.gomdori.app/law"
+    a = (f({"mcpServers": {"korean-law": {"type": "http", "url": G + "?profile=lite&oc=FAKEKEY_A1"}}}) == ("FAKEKEY_A1", "korean-law(주소)")
+         and f({"mcpServers": {"law": {"command": "npx", "args": ["-y", "mcp-remote", G + "?OC=FAKEKEY_A2"]}}}) == ("FAKEKEY_A2", "law(주소)")
+         and f({"mcpServers": {"law": {"url": "https://korean-law-mcp.fly.dev/mcp?oc=FAKEKEY_A3"}}}) == ("FAKEKEY_A3", "law(주소)"))
+    c = (f({"projects": {"/p": {"mcpServers": {"klaw": {"command": "npx", "args": ["-y", "korean-law-mcp@4.15.43"], "env": {"LAW_OC": "FAKEKEY_C3"}}}}}}) == ("FAKEKEY_C3", "klaw")
+         and f({"mcpServers": {"klaw": {"command": "C:\\npm\\korean-law-mcp.cmd", "env": {"LAW_OC": "FAKEKEY_C4"}}}}) == ("FAKEKEY_C4", "klaw"))
+    d = (f({"mcpServers": {"korean-law": {"type": "http", "url": G, "headers": {"X-API-Key": "FAKEKEY_D1", "apikey": "FAKEKEY_D2"}}}}) == ("FAKEKEY_D2", "korean-law(헤더)")
+         and f({"mcpServers": {"korean-law": {"type": "http", "url": G, "headers": {"x-law-oc": "FAKEKEY_D3"}}}}) == ("FAKEKEY_D3", "korean-law(헤더)")
+         and f({"mcpServers": {"law": {"command": "npx", "args": ["mcp-remote", G, "--header", "apikey:FAKEKEY_D4"]}}}) == ("FAKEKEY_D4", "law(헤더)")
+         and f({"mcpServers": {"korean-law": {"url": G + "?oc=FAKEKEY_D5", "headers": {"apikey": "FAKEKEY_D6"}}}}) == ("FAKEKEY_D6", "korean-law(헤더)"))
+    e = (f({"mcpServers": {"korean-law": {"type": "http", "url": "https://law.example.com/mcp", "headers": {"Authorization": "Bearer FAKEKEY_E1"}}}}) == (None, None)
+         and f({"mcpServers": {"korean-law": {"type": "http", "url": G, "headers": {"apikey": "${user_config.api_key}"}}}}) == (None, None)
+         and f({"mcpServers": {"korean-law": {"url": G + "?oc=honggildong"}}}) == (None, None)
+         and f({"mcpServers": {"korean-law": {"url": G + "?oc=%3C%EB%B3%B8%EC%9D%B8%ED%82%A4%3E"}}}) == (None, None)
+         and f({"mcpServers": {"korean-law": {"headers": {"apikey": "your-api-key"}}}}) == (None, None)
+         and f({"mcpServers": {"korean-law": {"url": G + "?doc=1"}}}) == (None, None)
+         and f({"mcpServers": {"korean-law": {"url": "http://[bad?oc=FAKEKEY_E2"}}}) == (None, None)
+         and f({"mcpServers": {"korean-law": {"args": 5, "headers": [], "url": 3}}}) == (None, None))
+    g = (f({"mcpServers": {"other": {"url": "https://example.com/x?oc=FAKEKEY_G1"}}}) == (None, None)
+         and f({"mcpServers": {"gw": {"url": "https://gw.example.com/mcp?upstream=" + G, "headers": {"apikey": "FAKEKEY_G2"}}}}) == (None, None)
+         and f({"mcpServers": {"lawyer": {"url": "https://mcp.gomdori.app/lawyer?oc=FAKEKEY_G3"}}}) == (None, None)
+         and f({"mcpServers": {"notes": {"command": "node", "args": ["/home/u/korean-law-mcp-notes/index.js"], "env": {"LAW_OC": "FAKEKEY_G4"}}}}) == (None, None))
+    k = (f({"mcpServers": {"korean-law": {"type": "http", "url": "https://law.myorg.example/mcp", "headers": {"apikey": "FAKEKEY_K1"}}}}) == (None, None)
+         and f({"mcpServers": {"korean-law": {"command": "npx", "args": ["mcp-remote", "https://law.myorg.example/mcp", "--header", "x-api-key:FAKEKEY_K2"]}}}) == (None, None)
+         and f({"mcpServers": {"korean-law": {"url": "https://law.myorg.example/mcp?oc=FAKEKEY_K3", "headers": {"apikey": "FAKEKEY_K4"}}}}) == ("FAKEKEY_K3", "korean-law(주소)")
+         and f({"mcpServers": {"law": {"command": "npx", "args": ["mcp-remote", G, "--header", "apikey:${KLAW_KEY}"], "env": {"KLAW_KEY": "FAKEKEY_K5"}}}}) == ("FAKEKEY_K5", "law(헤더)")
+         and f({"mcpServers": {"law": {"command": "npx", "args": ["mcp-remote", G, "--header", "apikey:${NOPE}"], "env": {"KLAW_KEY": "FAKEKEY_K6"}}}}) == (None, None))
+    h = (f({"mcpServers": {"aaa": {"args": ["korean-law-mcp"], "env": {"LAW_OC": "FAKEKEY_H1"}}, "korean-law": {"env": {"LAW_OC": "FAKEKEY_H2"}}}}) == ("FAKEKEY_H2", "korean-law")
+         and f({"mcpServers": {"korean-law": {"url": G + "?oc=FAKEKEY_H3"}, "lawkit": {"env": {"LAW_OC": "FAKEKEY_H4"}}}}) == ("FAKEKEY_H4", "lawkit")
+         and f({"mcpServers": {"law": {"url": G + "?oc=FAKEKEY_H5"}}, "projects": {"/p": {"mcpServers": {"korean-law": {"env": {"LAW_OC": "FAKEKEY_H6"}}}}}}) == ("FAKEKEY_H6", "korean-law"))
+    return a and c and d and e and g and h and k
+
+
 def _unit_v032():
     """0.3.2: AGENTS.override.md 거부, 설정의 공백·$VAR 값은 키 아님, JSON 아닌 행은 키 글자를 가림, 캐시 검사 세 갈래."""
     a = _pack_path_bad(pathlib.Path("/x/sub/AGENTS.override.md")) is not None and _pack_path_bad(pathlib.Path("/x/sub/agents.OVERRIDE.md")) is not None
@@ -2440,6 +2611,7 @@ def _unit_v032():
 
 def _unit_checks():
     checks = [
+        ("0.3.3 Korean Law MCP 주소(?oc=)·헤더·다른 이름 항목에서 인증키 찾기", _unit_v033),
         ("0.3.2 보완(AGENTS.override.md·설정 공백 값·JSON 아닌 행·캐시 검사)", _unit_v032),
         ("_jo 정상 경계", lambda: _jo("제1조") == "000100" and _jo("제100조의2") == "010002" and _jo("103의30") == "010330" and _jo("010330") == "010330"),
         ("_jo 비정상 거부", lambda: all(_raises(_jo, s) for s in ["제1조abc", "제1조제2항", "1.5", "제0조", "제12345조"])),
@@ -2585,7 +2757,7 @@ def main():
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8")
         _, where = _oc_source()
-        print(f"FOUND 인증키 있음: {where}" if where else "MISSING 인증키 없음: LAW_OC 환경변수, ~/.claude.json, 데스크톱 앱 설정의 korean-law·lawkit 항목 모두 없음")
+        print(f"FOUND 인증키 있음: {where}" if where else "MISSING 인증키 없음: LAW_OC 환경변수, ~/.claude.json·데스크톱 앱 설정의 Korean Law MCP·lawkit 항목(env의 LAW_OC, apikey 등 헤더, 주소의 ?oc=) 모두 없음. Korean Law MCP를 플러그인·claude.ai 커넥터로 쓰거나 키 없이 썼다면 lawkit README의 MISSING 안내대로 lawkit 등록에 키를 한 번 넣으세요(채팅창에 붙여 넣지 말 것)")
         return 0 if where else 1
     if a.selftest:
         return selftest()
