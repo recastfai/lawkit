@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""lawkit — 법제처 국가법령정보 Open API(DRF) 위에 얹은 얇은 도구.
+"""lawkit: 법제처 국가법령정보 Open API(DRF) 위에 얹은 얇은 도구.
 
 korean-law MCP와 함께 쓰는 보완 도구다. 세무 검토에서 자주 막히던 것을 채운다.
   1) 부칙(적용례·경과조치) 원문 조회                → law_addenda
@@ -8,7 +8,7 @@ korean-law MCP와 함께 쓰는 보완 도구다. 세무 검토에서 자주 막
   3) 조문 원문·특정 시행일 판 인출, JSON 우선          → law_article / law_versions
   4) 조문 안의 참조 조문·위임 문구 따라가기            → law_refs
   5) 국세청 예규를 제목+본문으로 검색                → nts_search
-  6) 예규 요약표(사실관계·질의요지·요지 앞부분)·본문 묶음 파일 → nts_pack
+  6) 예규 요약표(사실관계·질의요지·요지·회신 앞부분)·본문 묶음 파일 → nts_pack
   7) 조례·규칙(자치법규) 기준일 판 조문·판 목록(폐지 판 포함), 부칙 시행일 단서 경고 → ordin_article / ordin_versions
      예규 본문(요지·회신·질의내용 전문)은 법제처 API에 없어 taxlaw.nts.go.kr에서 받는다.
 
@@ -31,7 +31,9 @@ korean-law MCP와 함께 쓰는 보완 도구다. 세무 검토에서 자주 막
        python lawkit.py pack 200000000000013380 010000000000025173 --out triage.md [--full]
        python lawkit.py ordin "서울특별시 시세 감면 조례" 제3조 [--efyd 20200601] [--ordin-id ID]   (조 생략 시 목차)
        python lawkit.py ordin-versions "서울특별시 시세 감면 조례"
-       python lawkit.py --selftest                   (오프라인 단위검사 → 네트워크 preflight → 실 API 6건)
+       python lawkit.py --selftest                   (오프라인 단위검사 → 네트워크 preflight → 실 API 2건)
+       python lawkit.py --selftest-full              (위와 같고 실 API는 회귀 검사 전체)
+       python lawkit.py --version
 인증키: 환경변수 LAW_OC. 없으면 ~/.claude.json, Claude 데스크톱 앱 설정(claude_desktop_config.json)의 korean-law·lawkit 항목(사용자·기본 범위)의 env를 읽고,
 그래도 없으면 Korean Law MCP 항목(이름이 달라도 korean-law-mcp 패키지나 mcp.gomdori.app/law·korean-law-mcp.fly.dev 주소를 가리키면)의
 env, apikey 등 헤더(공개 서버 주소일 때만), 주소의 ?oc=를 읽는다.
@@ -40,14 +42,70 @@ env, apikey 등 헤더(공개 서버 주소일 때만), 주소의 ?oc=를 읽는
 import json, os, re, sys, time, sqlite3, hashlib, urllib.request, urllib.parse, argparse, pathlib, threading
 from concurrent.futures import ThreadPoolExecutor
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 API = "https://www.law.go.kr/DRF/"
 CACHE_DIR = pathlib.Path(os.environ.get("LAWKIT_CACHE", pathlib.Path.home() / ".cache" / "lawkit"))
 TTL_SEARCH, TTL_LAW = 6 * 3600, 7 * 24 * 3600
 # 판 목록(lawSearch law/eflaw)은 하루 단위로 바뀐다. MST로 지정한 본문은 그 판 고유의 문언이라 바뀌지 않는다.
 TTL_VERSIONS, TTL_FIXED_BODY = TTL_SEARCH, 3650 * 24 * 3600
-WORKERS = int(os.environ.get('LAWKIT_WORKERS', '6'))  # 동시 요청 수(법제처·국세청 부하를 고려한 상한)
+__version__ = "0.3.4"
+MIN_PY = (3, 10)  # 지원 기준 최소 파이썬 판(README 설치 요건). 실행 시험은 3.11·3.12만. 그 아래는 경고만 낸다(3.10 전용 문법·표준 라이브러리 0건)
+
+
+def _workers(v):
+    """동시 요청 수를 1~16으로 묶는다. 숫자가 아니면 6(0이면 첫 요청부터 멈추고 음수는 서버가 안 떴다, 2026-12-06 리뷰 F13)."""
+    try:
+        return max(1, min(int(str(v).strip()), 16))
+    except (TypeError, ValueError):
+        return 6
+
+
+WORKERS = _workers(os.environ.get('LAWKIT_WORKERS', '6'))  # 동시 요청 수(법제처·국세청 부하를 고려한 상한)
+_KST = timezone(timedelta(hours=9))
+
+
+def _today(now=None):
+    """기준일 기본값 '오늘'은 한국 날짜다. UTC로 도는 기계에서 KST 0~9시에 전날 판을 고르지 않게(2026-12-06 리뷰 F9). now는 단위검사용."""
+    return (now or datetime.now(_KST)).astimezone(_KST).strftime("%Y%m%d")
+
+
+_RUN_WARN, _RUN_WARN_LOCK = [], threading.Lock()
+
+
+def _warn(msg):
+    """도구 한 번 실행 중 생긴 경고(캐시를 못 씀, 깨진 글자 등). 결과의 lawkit_warnings로 나간다."""
+    with _RUN_WARN_LOCK:
+        if msg not in _RUN_WARN and len(_RUN_WARN) < 50:  # 도구를 직접 import해 오래 돌리는 스크립트에서 끝없이 쌓이지 않게
+            _RUN_WARN.append(msg)
+
+
+def _take_warnings():
+    with _RUN_WARN_LOCK:
+        w = list(_RUN_WARN)
+        _RUN_WARN.clear()
+    return w
+
+
+def _with_warnings(fn):
+    """fn을 실행하고 그동안 생긴 경고를 결과 맨 앞 lawkit_warnings로 붙인다. 오류로 끝나면 경고를 예외에 실어 오류문 뒤에 붙인다."""
+    _take_warnings()
+    try:
+        r = fn()
+    except Exception as e:
+        e.lawkit_warnings = _take_warnings()
+        raise
+    w = _take_warnings()
+    return dict(lawkit_warnings=w, **r) if w and isinstance(r, dict) and "lawkit_warnings" not in r else r
+
+
+def _warn_tail(w):
+    return ("\n[lawkit 경고] " + " / ".join(w)) if w else ""
+
+
+def _front(d, *keys):
+    """요약·잘림·실패·경고 칸을 결과 앞으로. Claude Code는 5만 자 넘는 결과를 파일로 돌리고 앞부분부터 읽는다(2026-12-06 리뷰 F8)."""
+    return {**{k: d[k] for k in keys if k in d}, **d}
 _HTTP_SLOTS = threading.BoundedSemaphore(WORKERS)  # 바깥·안쪽 병렬이 겹쳐도 law.go.kr 동시 요청은 WORKERS개까지
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 PAGE = 100  # lawSearch display 최대치
@@ -269,17 +327,41 @@ def _private(p, mode):
 
 
 def _db():
-    CACHE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-    con = sqlite3.connect(CACHE_DIR / "cache.sqlite", timeout=30)  # 병렬 조회 중 쓰기 잠금 대기
-    con.execute("CREATE TABLE IF NOT EXISTS c (k TEXT PRIMARY KEY, t REAL, v TEXT)")
-    if not _CACHE_SCRUB["done"]:
-        with _CACHE_SCRUB["lock"]:
-            if not _CACHE_SCRUB["done"]:
-                _private(CACHE_DIR, 0o700)
-                _private(CACHE_DIR / "cache.sqlite", 0o600)
-                _scrub_cache(con)
-                _CACHE_SCRUB["done"] = True
-    return con
+    """캐시 연결. 열 수 없으면(파일 손상·권한·잠금) None을 돌려주고 경고를 남긴다. 캐시 없이도 조회는 한다(2026-12-06 리뷰 F7)."""
+    path = CACHE_DIR / "cache.sqlite"
+    con = None
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        con = sqlite3.connect(path, timeout=30)  # 병렬 조회 중 쓰기 잠금 대기
+        con.execute("CREATE TABLE IF NOT EXISTS c (k TEXT PRIMARY KEY, t REAL, v TEXT)")
+        if not _CACHE_SCRUB["done"]:
+            with _CACHE_SCRUB["lock"]:
+                if not _CACHE_SCRUB["done"]:
+                    _private(CACHE_DIR, 0o700)
+                    _private(path, 0o600)
+                    _scrub_cache(con)
+                    _CACHE_SCRUB["done"] = True
+        return con
+    except (sqlite3.Error, OSError) as e:
+        _close(con)
+        _warn(f"캐시를 열지 못해 캐시 없이 조회함({type(e).__name__}: {str(e)[:80]}). 파일이 깨졌으면 지우거나 옮기면 다시 만든다: {path}")
+        return None
+
+
+def _dup_warn(what, total, uniq):
+    """두 번 받아도 서로 다른 건수가 totalCnt보다 적게 같으면 중복을 빼고 진행하며 알린다(2026-12-06 리뷰 V5·D1).
+    원천 목록에 같은 행이 두 번 있는 경우와, 매번 같은 페이지 경계에서 행이 빠지는 경우를 가르지 못한다."""
+    _warn(f"{what}: totalCnt {total}건 중 서로 다른 건 {uniq}건. 두 번 받아도 같아 중복 행을 빼고 진행함. "
+          "원천 목록에 같은 행이 두 번 있거나 페이지 경계에서 빠진 건이 있을 수 있으니 목록은 법제처 화면으로 확인")
+
+
+def _close(con):
+    """캐시 연결을 닫는다. Windows는 열린 파일을 지우지 못한다(2026-12-06 리뷰 V12: 단위검사 임시 폴더가 남음)."""
+    if con is not None and hasattr(con, "close"):
+        try:
+            con.close()
+        except sqlite3.Error:
+            pass
 
 
 def _scrub_cache(con):
@@ -392,7 +474,13 @@ def _unit_read_bad_json():
 
     g = globals()
     old_db, old_oc, old_open = g["_db"], g["_oc"], urllib.request.urlopen
-    g["_db"], g["_oc"] = (lambda: con), (lambda: "FAKEKEY_UNIT")
+    class _Keep:  # _get은 끝나면 연결을 닫는다(리뷰 V12). 시험이 뒤에서 행을 읽을 수 있게 닫기만 무시한다
+        def __getattr__(self, n):
+            return getattr(con, n)
+
+        def close(self):
+            pass
+    g["_db"], g["_oc"] = (lambda: _Keep()), (lambda: "FAKEKEY_UNIT")
     urllib.request.urlopen = lambda url, timeout=None: _Resp()
     try:
         d, _ = _get("y.do", {"a": "1"}, 3600)
@@ -451,12 +539,25 @@ def _fresh(t, ttl):
 
 def _get(path, params, ttl, refresh=False, valid=None):
     """JSON 응답과 공개용 URL. 캐시 키는 OC를 제외한 URL의 해시(같은 키로 여러 인증키가 캐시를 공유한다).
-    valid(data)가 거짓인 응답(오류 JSON 등)은 캐시에 저장하지 않고, 캐시에 남은 것도 쓰지 않는다."""
+    valid(data)가 거짓인 응답(오류 JSON 등)은 캐시에 저장하지 않고, 캐시에 남은 것도 쓰지 않는다.
+    캐시를 못 읽거나 못 써도 조회는 계속하고 경고만 남긴다. 캐시 쓰기는 HTTP 재시도 밖에서 한다(쓰기 실패로 같은 요청을 다시 보내지 않게).
+    연 캐시 연결은 끝나면 닫는다(리뷰 V12)."""
+    con = _db()
+    try:
+        return _get_con(con, path, params, ttl, refresh, valid)
+    finally:
+        _close(con)
+
+
+def _get_con(con, path, params, ttl, refresh, valid):
     public = _public_url(path, params)
     key = hashlib.sha1(public.encode()).hexdigest()
-    con = _db()
-    if not refresh:
-        row = con.execute("SELECT t, v FROM c WHERE k=?", (key,)).fetchone()
+    if not refresh and con is not None:
+        try:
+            row = con.execute("SELECT t, v FROM c WHERE k=?", (key,)).fetchone()
+        except sqlite3.Error as e:
+            row = None
+            _warn(f"캐시를 읽지 못해 다시 받음({type(e).__name__}: {str(e)[:80]})")
         if row and _fresh(row[0], ttl):
             text = _scrub_oc(row[1])
             try:
@@ -470,6 +571,7 @@ def _get(path, params, ttl, refresh=False, valid=None):
                 except sqlite3.Error:
                     pass
             if cached is not None and (valid is None or valid(cached)):
+                _check_fffd(text, public)
                 return cached, public
     oc = _oc()
     url = API + path + "?" + urllib.parse.urlencode(dict(params, OC=oc, type="JSON"))
@@ -477,19 +579,33 @@ def _get(path, params, ttl, refresh=False, valid=None):
     for _ in range(3):
         try:
             with _HTTP_SLOTS:
-                raw = urllib.request.urlopen(url, timeout=45).read().decode("utf-8", "ignore")
+                raw = urllib.request.urlopen(url, timeout=45).read().decode("utf-8", "replace")
             raw = _scrub_oc(raw)
             if raw.lstrip().startswith("<"):
                 raise RuntimeError("API가 HTML/XML을 반환(JSON 아님)")
             data = json.loads(raw)
-            if valid is None or valid(data):
-                con.execute("REPLACE INTO c VALUES (?,?,?)", (key, time.time(), raw))
-                con.commit()
-            return data, public
+            break
         except Exception as e:
             last = e
             time.sleep(1.5)
-    raise RuntimeError(f"법제처 API 호출 실패({type(last).__name__}: {str(last)[:120]}) — {public}")
+    else:
+        raise RuntimeError(f"법제처 API 호출 실패({type(last).__name__}: {str(last)[:120]}): {public}")
+    broken = _check_fffd(raw, public)
+    if con is not None and not broken and (valid is None or valid(data)):
+        try:
+            con.execute("REPLACE INTO c VALUES (?,?,?)", (key, time.time(), raw))
+            con.commit()
+        except sqlite3.Error as e:
+            _warn(f"캐시에 저장하지 못함({type(e).__name__}: {str(e)[:80]}). 이번 결과는 정상으로 받은 것")
+    return data, public
+
+
+def _check_fffd(text, public):
+    """깨진 바이트를 버리지 않고 U+FFFD로 남긴다. 있으면 경고하고 캐시에 저장하지 않는다(2026-12-06 리뷰 F12)."""
+    if "\ufffd" in text:
+        _warn(f"응답에 깨진 글자(U+FFFD)가 있음. 그 자리의 글자는 법제처 원문 화면으로 확인: {public}")
+        return True
+    return False
 
 
 # ---------- helpers ----------
@@ -591,12 +707,12 @@ def _search_params(target, name, page=None):
     return p
 
 
-def _search_all_fetch(name, target, key, refresh):
+def _search_all_fetch(name, target, key, refresh, prev=None):
     fetch = lambda page: _aslist(_get("lawSearch.do", _search_params(target, name, page), TTL_VERSIONS, refresh, valid=_is_law_search)[0]
                                  .get("LawSearch", {}).get("law"))
     first, _ = _get("lawSearch.do", _search_params(target, name, 1), TTL_VERSIONS, refresh, valid=_is_law_search)
     if not _is_law_search(first):  # 인증키 오류·IP 미등록이면 '정확 일치 없음'이 아니라 원인을 보여 준다
-        raise RuntimeError(f"법제처 법령 검색 응답이 예상 형식이 아님(인증키·IP 등록·요청 확인): {json.dumps(first, ensure_ascii=False)[:200]}")
+        raise RuntimeError(f"법제처 법령 검색 응답이 예상 형식이 아님(인증키·IP 등록·요청 확인): {_resp_brief(first)}")
     pages = [_aslist(first.get("LawSearch", {}).get("law"))]
     try:
         total = int(first.get("LawSearch", {}).get("totalCnt") or 0)
@@ -618,14 +734,27 @@ def _search_all_fetch(name, target, key, refresh):
     got = sum(len(p) for p in pages)
     if total and got != total:
         raise LookupError(f"'{name}' 검색 결과를 {got}건 받았는데 totalCnt는 {total}건. refresh로 다시 조회")
-    rows, cands = [], []
+    ukey = lambda l: (l.get("법령일련번호"), l.get("시행일자"), l.get("법령ID"))
+    keys = {ukey(l) for p in pages for l in p}
+    if total and len(keys) != total:  # 페이지 사이에 행이 겹치고 다른 행이 빠지면 건수만으로는 못 잡는다(2026-12-06 리뷰 F3)
+        if prev is None:  # 한 번 새로 받는다
+            return _search_all_fetch(name, target, key, True, keys)
+        if keys != prev:
+            raise LookupError(f"'{name}' 검색 결과 {total}건 중 서로 다른 판은 {len(keys)}건(페이지 사이 중복·누락). 다시 받아도 달라 멈춤. 잠시 뒤 refresh로 다시 조회")
+        # 두 번 받아 같은 판들이면 중복만 빼고 진행한다(리뷰 V5: 0.3.3은 이때 결과를 냈다). 빠진 판이 있을 수 있어 메모하지 않는다(D1)
+        _dup_warn(f"'{name}' 판 목록", total, len(keys))
+    deduped = bool(total and len(keys) != total)
+    rows, cands, seen = [], [], set()
     for laws in pages:
         for l in laws:
+            if ukey(l) in seen:
+                continue
+            seen.add(ukey(l))
             if l.get("법령명한글") == name:
                 rows.append(l)
             elif l.get("법령명한글") and l["법령명한글"] not in cands:
                 cands.append(l["법령명한글"])
-    if rows:
+    if rows and not deduped:
         with _MEMO_LOCK:
             _SEARCH_MEMO[key] = (time.time(), list(rows))
     if not rows:
@@ -647,50 +776,17 @@ def law_versions(name, refresh=False):
                 source=_public_url("lawSearch.do", _search_params("eflaw", name)))
 
 
-def resolve_mst(name, efYd=None, refresh=False):
-    """조회할 판을 정한다. efYd가 있으면 그 날짜에 시행 중이던 판(시행일 ≤ efYd 중 최신)."""
-    if not efYd:
-        info = find_law(name, refresh)
-        note = "현행(법제처 현행 표시판)"
-        # 법제처 '현행' 표시는 시행일이 가장 늦은 판에 붙는다. 그 판보다 늦게 공포됐지만 먼저 시행된 개정(예: 2025.12.23 공포·2026.1.1 시행)의
-        # 문구가 그 판 본문에 안 들어 있을 수 있다(2026-09-17 실측: 부가가치세법 §60 3%→4%). 시행 중인 판 중 공포일이 가장 늦은 판이 다르면 알린다.
-        try:
-            today = time.strftime("%Y%m%d")
-            inforce = [v for v in law_versions(name, refresh)["versions"] if v["efYd"] <= today]
-            if inforce:
-                latest_pub = max(inforce, key=lambda v: (v["pubDate"], v["mst"]))
-                if latest_pub["mst"] != info["mst"]:
-                    note += (f" — 주의: 시행 중인 판 중 공포일이 가장 늦은 판은 MST {latest_pub['mst']}(공포 {latest_pub['pubDate']}, 시행 {latest_pub['efYd']})로 다르다. "
-                             f"이 판의 개정 문구가 현행 표시판에 없을 수 있으니 결론 조문은 efYd={latest_pub['efYd']}로 한 번 더 열어 대조할 것")
-        except Exception:
-            pass
-        return info["mst"], info["efYd"], note
-    efYd = _efyd(efYd)
-    vers = [v for v in law_versions(name, refresh)["versions"] if v["efYd"] <= efYd]
-    if not vers:
-        raise LookupError(f"{name}: {efYd} 이전에 시행된 판이 연혁에 없음")
-    same = [v for v in vers if v["efYd"] == vers[0]["efYd"]]
-    note = f"시행 {vers[0]['efYd']} 판(MST {vers[0]['mst']})"
-    if len(same) > 1:
-        note += f" — 같은 시행일 판 {len(same)}개 중 공포일·MST가 가장 늦은 것을 골랐다: " + ", ".join(v["mst"] for v in same)
-    return vers[0]["mst"], vers[0]["efYd"], note
-
-
-def _units(mst, refresh=False):
-    d, url = _get("lawService.do", dict(target="law", MST=mst), TTL_LAW, refresh, valid=_has_basic_info)
-    law = d.get("법령", {})
-    units = _aslist(law.get("조문", {}).get("조문단위"))
-    return law, [u for u in units if u.get("조문여부") == "조문"] or units, url
-
-
 # ---------- core ----------
 def _select_effective(name, efYd=None, refresh=False):
     """Select the requested day's effective edition; omission means today.
 
-    This dated-body path differs from resolve_mst's current-display default.
+    This dated-body path differs from the current-display edition (find_law).
     The request date is not the API's edition effective-date parameter.
+    늦게 공포됐지만 먼저 시행된 개정의 문구는 시행일 본문(eflaw, MST+efYd)에 합쳐져 온다. 2026-12-06 실측: 부가가치세법
+    MST 276117(공포 2025-10-01, 시행 2026-01-02) 제60조③에 2025-12-23 공포 개정의 4%가 들어 있음. 그래서 판 사이 경고는 달지 않는다
+    (리뷰 F4 경고는 이 실측으로 헛경고라 0.3.4에서 뺌). MST만 주고 efYd를 빼면 공포 당시 본문이 오므로 efYd를 늘 함께 넘긴다.
     """
-    requested = _efyd(efYd) if efYd is not None else time.strftime("%Y%m%d")
+    requested = _efyd(efYd) if efYd is not None else _today()
     datetime.strptime(requested, "%Y%m%d")
     rows = [v for v in law_versions(name, refresh)["versions"] if _efyd(v["efYd"]) <= requested]
     rows.sort(key=lambda v: (v["efYd"], v["pubDate"], int(v["mst"])), reverse=True)
@@ -768,10 +864,10 @@ def law_article(name, jo, efYd=None, refresh=False):
                   efYd=u.get("조문시행일자"), text=_text(u), image_links=_image_links(u),
                   image_visual_check_performed=False) for u in units]
     return dict(name=name, jo=parts[0]["label"], version=note, mst=info["mst"], efYd=info["efYd"],
-                requestedDate=info["requestedDate"], pubDate=basic["공포일자"], pubNo=basic["공포번호"],
-                retrieval_view="effective_date_body", source_metadata_matched=True,
-                legal_application_verified=False, history_coverage_verified=False,
-                articles=parts, link=_link(name, parts[0]["label"]), source=url)
+               requestedDate=info["requestedDate"], pubDate=basic["공포일자"], pubNo=basic["공포번호"],
+               retrieval_view="effective_date_body", source_metadata_matched=True,
+               legal_application_verified=False, history_coverage_verified=False,
+               articles=parts, link=_link(name, parts[0]["label"]), source=url)
 
 
 def law_articles(requests, refresh=False):
@@ -806,9 +902,9 @@ def law_articles(requests, refresh=False):
     with ThreadPoolExecutor(WORKERS) as pool:  # 순서는 요청 순서 그대로
         items = list(pool.map(one, enumerate(checked)))
     succeeded = sum(item['status'] == 'ok' for item in items)
-    return dict(items=items, requested_count=len(items), succeeded_count=succeeded,
+    return dict(requested_count=len(items), succeeded_count=succeeded,
                 failed_count=len(items)-succeeded, all_requests_succeeded=succeeded == len(items),
-                legal_application_verified=False, history_coverage_verified=False)
+                legal_application_verified=False, history_coverage_verified=False, items=items)
 
 
 def law_addenda(name, keywords=None, require=None, last=None, limit=20, max_chars=4000, refresh=False, mst=None, efYd=None):
@@ -877,17 +973,17 @@ def law_addenda(name, keywords=None, require=None, last=None, limit=20, max_char
         r['original_text_length'] = len(r['text'])
         r['text_truncated'] = len(r['text']) > max_chars
         if r['text_truncated']:
-            r["text"] = r["text"][:max_chars] + f" …[{len(r['text']) - max_chars}자 생략 — max_chars를 늘려 다시 조회]"
+            r["text"] = r["text"][:max_chars] + f" …[{len(r['text']) - max_chars}자 생략, max_chars를 늘려 다시 조회]"
     truncated = len(rows) > int(limit)
     rows = rows[: int(limit)]
     note = ""
     if not rows:
-        note = "매칭되는 부칙이 없다. '부칙 없음'이 아니라 '부칙 미확인'으로 적을 것 — require/keywords를 바꿔 다시 훑거나 조건 없이 전체를 읽어라."
+        note = "매칭되는 부칙이 없다. '부칙 없음'이 아니라 '부칙 미확인'으로 적을 것. require/keywords를 바꿔 다시 훑거나 조건 없이 전체를 읽어라."
     elif req and not kws:
         note = "require만 적용됨. 적용례·경과조치를 찾는 목적이면 keywords=['적용례','경과조치']를 함께 주어라."
     if truncated:
         note += f" 결과 {limit}건으로 잘림(limit 조정)."
-    return dict(name=name, mst=info["mst"], efYd=basic.get('시행일자'), selected_efYd=info['efYd'],
+    return _front(dict(name=name, mst=info["mst"], efYd=basic.get('시행일자'), selected_efYd=info['efYd'],
                 requestedDate=requested_date, selection=selection,
                 pubDate=basic['공포일자'], pubNo=basic['공포번호'], retrieval_view='publication_addenda',
                 source_metadata_matched=True, metadata_checked=list(expected), mst_identity_verified=False,
@@ -900,7 +996,7 @@ def law_addenda(name, keywords=None, require=None, last=None, limit=20, max_char
                     full_stored_addenda_returned=total == len(rows) and not any(r['text_truncated'] for r in rows)),
                 limitations=['공포판 부칙 조회이며 법적 적용 시점 검증이 아니다.',
                     'MST는 요청 URL과 연혁으로 연결했으며 원응답의 독립 MST 식별값으로 확인한 것은 아니다.',
-                    'selected_efYd와 공포판 기본 시행일 efYd는 다를 수 있다.'])
+                    'selected_efYd와 공포판 기본 시행일 efYd는 다를 수 있다.']), "name", "note", "total", "count", "coverage", "limitations")
 
 
 def law_grep(name, keywords, mode="any", efYd=None, limit=40, refresh=False):
@@ -936,19 +1032,81 @@ def law_grep(name, keywords, mode="any", efYd=None, limit=40, refresh=False):
                 matched=len(returned), matched_total=len(out), truncated=len(out)>limit, articles=returned, source=url)
 
 
+_REF_RE = re.compile(r"(?:「([^」]+)」\s*|(?<![가-힣])(같은\s*법\s*시행령|같은\s*법\s*시행규칙|같은\s*법|같은\s*영|같은\s*규칙|동법\s*시행령|동법\s*시행규칙|동법|동령|이\s*법|이\s*영|이\s*규칙|부칙|법|영|규칙)\s*)?"
+                     r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?")
+_REF_JOIN = re.compile(r"(?:\s|제\d+항|제\d+호|[가나다라마바사아자차카타파하]목|의\d+|까지|및|또는|ㆍ|·|,|부터|내지|와|과|이나)+")  # 앞 인용과 이 조 사이가 항·호 번호와 이음말뿐이면 이어진 인용
+_REF_CONJ = re.compile(r"및|또는|ㆍ|·|,|부터|내지|와|과|이나")
+_DELEG_RE = re.compile(r"(?<![가-힣])(?:대통령령|총리령|[가-힣]{0,12}부령|[가-힣]{0,20}조례)\s*(?:으로|로|이|가)\s*정(?:하는|한다|하며|할|하고|하여)[^.。,]{0,40}")
+
+
+def _ref_law(prefix, bracket, name, prev, prev_sub=None):
+    """참조 조문의 법령을 정한다 → (법령명 또는 None, 근거). 시행령 속 '법'은 모법, 시행규칙 속 '영'은 시행령, '같은 법'은 바로 앞에 이름이 나온 법령.
+    '같은 영'·'같은 규칙'은 그 뒤 '같은 법 시행령'·'동법 시행규칙' 등으로 정한 것(prev_sub)이 있으면 그것, 없으면 바로 앞에 이름이 나온 시행령·시행규칙.
+    정하지 못하면 None(2026-12-06 리뷰 F1: 0.3.3은 「」 없는 조를 모두 조회한 법령의 조로 붙였다. V2: 동법 시행령, 같은 법 시행령 뒤의 같은 영)."""
+    base = re.sub(r"\s*(시행령|시행규칙)$", "", name)
+    sub = name != base  # 시행령·시행규칙이면 True
+    prev_sub = prev_sub or {}
+    if bracket:
+        return bracket.strip(), "「」"
+    p = re.sub(r"\s+", " ", prefix or "").strip()
+    q = p.replace(" ", "")  # '같은법'처럼 붙여 쓴 꼴도 같게 본다
+    if q in ("", "이법", "이영", "이규칙"):
+        return name, p or "접두어 없음"
+    if q in ("같은법", "동법"):  # 앞에 이름이 나온 법률. 앞이 시행령·시행규칙이면 정하지 않는다
+        return (prev, p) if prev and not re.search(r"(시행령|시행규칙)$", prev) else (None, p)
+    if q in ("같은영", "동령"):
+        return (prev_sub.get("시행령") or (prev if prev and prev.endswith("시행령") else None)), p
+    if q == "같은규칙":
+        return (prev_sub.get("시행규칙") or (prev if prev and prev.endswith("시행규칙") else None)), p
+    m = re.fullmatch(r"(?:같은법|동법)(시행령|시행규칙)", q)
+    if m:
+        return ((re.sub(r"\s*(시행령|시행규칙)$", "", prev) + " " + m.group(1)) if prev else None), p
+    if q == "법":
+        return (base, p) if sub else (None, p)
+    if q == "영":
+        return (base + " 시행령", p) if sub else (None, p)
+    if q == "규칙":
+        return (base + " 시행규칙", p) if sub else (None, p)
+    return None, p  # 부칙 제N조 등: 본문 조가 아니다
+
+
 def law_refs(name, jo, efYd=None, refresh=False):
+    """조문 안의 참조 조문과 위임 문구. 「」 법령·'법'·'영'·'규칙'·'같은 법'·'이 법' 접두어로 법령을 정하고,
+    「A법」 제1조 및 제2조처럼 바로 앞 인용에 '및'·'ㆍ'·'부터' 등으로 이어진 조는 앞 인용의 법령으로 본다(basis에 표시).
+    앞 인용의 법령을 정하지 못했으면 이어진 조도 정하지 않는다(2026-12-06 리뷰 V2).
+    조회한 법령의 조만 제목·첫 200자를 붙인다. 법령을 정하지 못한 조는 law=None·unresolved=True."""
     art = law_article(name, jo, efYd, refresh)
     text = " ".join(a["text"] for a in art["articles"])
     refs, seen = [], set()
-    for m in re.finditer(r"(?:「([^」]+)」\s*)?제(\d+)조(?:의(\d+))?(?:제(\d+)항)?", text):
-        law_name = m.group(1) or name
-        label = _jo_label(m.group(2), m.group(3))
-        key = (law_name, label)
-        if key in seen or label == art["jo"]:
+    prev_named, prev_sub, prev_end, prev_law, prev_unres = None, {}, None, None, False
+    for m in _REF_RE.finditer(text):
+        bracket, prefix = m.group(1), m.group(2)
+        label = _jo_label(m.group(3), m.group(4))
+        gap = text[prev_end:m.start()] if prev_end is not None else None
+        joined = bool(not bracket and not prefix and gap is not None and _REF_JOIN.fullmatch(gap) and _REF_CONJ.search(gap))
+        if joined and prev_law:
+            law_name, basis = prev_law, "앞 인용에 이어짐(원문 확인)"
+        elif joined and prev_unres:  # 법령을 정하지 못한 인용에 이어진 조를 조회한 법령의 조로 보지 않는다(2026-12-06 리뷰 V2)
+            law_name, basis = None, "미확인 인용에 이어짐"
+        else:
+            law_name, basis = _ref_law(prefix, bracket, name, prev_named, prev_sub)
+        q = re.sub(r"\s+", "", prefix or "")
+        if bracket or (prefix and law_name and q in ("법", "영", "규칙")):
+            prev_named, prev_sub = law_name, {}
+        elif law_name and re.fullmatch(r"(?:같은법|동법)(시행령|시행규칙)", q):
+            prev_sub = dict(prev_sub, **{("시행령" if q.endswith("시행령") else "시행규칙"): law_name})
+        prev_end, prev_unres = m.end(), law_name is None
+        prev_law = law_name if (bracket or prefix or basis.startswith("앞 인용")) and law_name != name else None
+        if law_name == name and label == art["jo"]:
+            continue
+        key = (law_name, label, basis if law_name is None else "")
+        if key in seen:
             continue
         seen.add(key)
-        item = dict(law=law_name, jo=label, para=m.group(4))
-        if law_name == name:
+        item = dict(law=law_name, jo=label, para=m.group(5), basis=basis)
+        if law_name is None:
+            item.update(unresolved=True, note="어느 법령의 조인지 정하지 못함(부칙 조이거나 앞에 이름이 없는 '같은 법' 등). 원문 확인")
+        elif law_name == name:
             try:
                 a = law_article(name, label, efYd, refresh)
                 item["title"] = a["articles"][0]["title"]
@@ -956,7 +1114,7 @@ def law_refs(name, jo, efYd=None, refresh=False):
             except Exception as e:
                 item["error"] = str(e)[:120]
         refs.append(item)
-    delegations = re.findall(r"(대통령령|재정경제부령|기획재정부령|행정안전부령)으로 정하는[^.。,]{0,40}", text)
+    delegations = list(dict.fromkeys(m.group(0).strip() for m in _DELEG_RE.finditer(text)))
     return dict(name=name, jo=art["jo"], version=art["version"], refs=refs, delegations=delegations[:20], link=art["link"])
 
 
@@ -1034,10 +1192,28 @@ def _has_ordin_body(d):
     return isinstance(s, dict) and isinstance(s.get("자치법규기본정보"), dict)
 
 
+def _resp_brief(data):
+    """형식이 틀린 응답을 오류문에 실을 때 result·msg 같은 칸만 싣는다. 응답 원문에는 가리개가 못 잡는 짧은 키가
+    맨 글자로 있을 수 있어서, 아는 키 글자는 길이와 상관없이 가린다(2026-12-06 리뷰 V19)."""
+    try:
+        oc = _oc_source()[0]
+    except Exception:  # noqa: BLE001 키를 못 찾아도 오류문은 낸다
+        oc = None
+
+    def mask(s):  # 자르기 전에 가린다(자르면 키 앞부분이 남을 수 있다, 2026-12-06 리뷰 D5)
+        s = _scrub_oc(s)
+        return s.replace(oc, "***") if oc else s
+    if isinstance(data, dict):
+        got = {str(k): mask(str(data[k]))[:120] for k in ("result", "msg", "message", "error", "code") if k in data}
+        if got:
+            return json.dumps(got, ensure_ascii=False)
+    return mask(json.dumps(data, ensure_ascii=False))[:200]  # 아는 칸이 없으면 가린 응답 앞부분(D6)
+
+
 def _ordin_checked(data, ok, what):
     """_get은 형식이 틀린 응답(인증키 오류 등)도 돌려준다. 그대로 쓰면 KeyError만 나므로 원인을 보여 주고 멈춘다."""
     if not ok(data):
-        raise RuntimeError(f"법제처 {what} 응답이 예상 형식이 아님(인증키·요청 확인): {json.dumps(data, ensure_ascii=False)[:200]}")
+        raise RuntimeError(f"법제처 {what} 응답이 예상 형식이 아님(인증키·요청 확인): {_resp_brief(data)}")
     return data
 
 
@@ -1046,7 +1222,7 @@ def _ordin_norm(s):
     return re.sub(r"\s+", "", str(s or "")).translate({ord(c): "·" for c in "ㆍ・‧∙"})
 
 
-def _ordin_search_all(name, refresh=False):
+def _ordin_search_all(name, refresh=False, prev=None):
     """연혁 포함(nw=2) 검색 결과 전부. 100건씩 받고, 받은 건수가 totalCnt와 다르면 실패한다."""
     params = lambda page: dict(target="ordin", query=name, display=PAGE, page=page, nw="2")
     fetch = lambda page: _ordin_checked(_get("lawSearch.do", params(page), TTL_VERSIONS, refresh, valid=_is_ordin_search)[0],
@@ -1065,6 +1241,21 @@ def _ordin_search_all(name, refresh=False):
                 rows += more
     if len(rows) != total:
         raise LookupError(f"'{name}' 판 목록을 {len(rows)}건 받았는데 totalCnt는 {total}건. refresh=true로 다시 조회")
+    ukey = lambda r: (str(r.get("자치법규일련번호")), str(r.get("시행일자")), str(r.get("자치법규ID")))
+    keys = {ukey(r) for r in rows}
+    if len(keys) != total:  # 페이지 사이 중복·누락(2026-12-06 리뷰 F3)
+        if prev is None:
+            return _ordin_search_all(name, True, keys)
+        if keys != prev:
+            raise LookupError(f"'{name}' 판 목록 {total}건 중 서로 다른 판은 {len(keys)}건(페이지 사이 중복·누락). 다시 받아도 달라 멈춤. 잠시 뒤 refresh=true로 다시 조회")
+        # 두 번 받아 같으면 중복만 빼고 진행한다(리뷰 V5·D1)
+        _dup_warn(f"'{name}' 조례 판 목록", total, len(keys))
+        seen, uniq_rows = set(), []
+        for r in rows:
+            if ukey(r) not in seen:
+                seen.add(ukey(r))
+                uniq_rows.append(r)
+        return uniq_rows, len(uniq_rows)
     return rows, total
 
 
@@ -1770,7 +1961,7 @@ def _ordin_redate(pool, requested, nos, refresh=False):
 def ordin_article(name, jo=None, efYd=None, ordinId=None, refresh=False):
     """조례·규칙의 기준일 판 조문. jo를 생략하면 그 판의 목차(조 번호·제목)만 준다. efYd를 생략하면 오늘.
     같은 이름 조례가 둘 이상 시행 중이면 ordinId로 고른다(ordin_versions의 ids·others에 있는 ID)."""
-    requested = _efyd(efYd) if efYd not in (None, "") else time.strftime("%Y%m%d")
+    requested = _efyd(efYd) if efYd not in (None, "") else _today()
     datetime.strptime(requested, "%Y%m%d")
     want = _jo(jo) if jo not in (None, "") else None
     groups, matched, _ = _ordin_groups(name, refresh)
@@ -1835,7 +2026,7 @@ def ordin_article(name, jo=None, efYd=None, ordinId=None, refresh=False):
         _ordin_trust(r["items"], changed, lambda it, h=h: it["head"] == h and not it["own"])
     pending = _ordin_pending_items(r["items"], requested)
     note = (f"시행 {sel['efYd']} 판(일련번호 {sel['mst']}, {sel['change']}); 요청 기준일 {requested}. 부칙의 시행일 문구(날짜·공포 후 N개월·공포한 날)로 "
-            "늦게 시행되는 규정을 찾아 경고한다. 적용례·경과조치와 다른(새) 조례 부칙의 소급 적용은 addenda와 법제처 화면에서 직접 확인")
+            "늦게 시행되는 규정을 찾아 경고한다. 적용례·경과조치는 판단하지 않는다. addenda는 이 판까지의 부칙이라, 뒤 판 부칙이 기준일 전 성립분에 소급 적용하는지는 ordin_versions로 다음 판을 찾아 ordin_article(efYd=그 판 시행일)의 addenda로 확인")
     if r["same_day"] > 1:
         note += f"; 같은 시행일 {r['same_day']}판 중 공포일·일련번호 최신 선택"
     out = dict(name=name, ordinName=basic.get("자치법규명"), org=basic.get("지자체기관명"), ordinId=sel["ordinId"],
@@ -1949,7 +2140,7 @@ def ordin_article(name, jo=None, efYd=None, ordinId=None, refresh=False):
                                "뒤쪽(이 판 자신의 부칙 포함)을 남김. 잘렸으면 link에서 전문 확인")
     if warnings:
         out["warnings"] = warnings
-    return out
+    return _front(out, "warnings", "in_force_text_verified")
 
 
 def _catch(fn, *a, **k):
@@ -2146,9 +2337,11 @@ def _nts_terms(query):
 
 
 def _nts_page(query, sv, display, page, sort, refresh):
-    data, src = _get("lawSearch.do", dict(target="ntsCgmExpc", query=query, search=sv, display=display, page=page, sort=sort), TTL_SEARCH, refresh,
-                     valid=lambda d: isinstance(d, dict) and isinstance(d.get("CgmExpc"), dict))
-    root = data.get("CgmExpc", {})
+    ok = lambda d: isinstance(d, dict) and isinstance(d.get("CgmExpc"), dict)
+    data, src = _get("lawSearch.do", dict(target="ntsCgmExpc", query=query, search=sv, display=display, page=page, sort=sort), TTL_SEARCH, refresh, valid=ok)
+    if not ok(data):  # 인증키 오류·IP 미등록이면 '예규 0건'이 아니라 원인을 보여 준다(2026-12-06 리뷰 F2)
+        raise RuntimeError(f"법제처 예규 검색 응답이 예상 형식이 아님(인증키·IP 등록·요청 확인): {_resp_brief(data)}")
+    root = data["CgmExpc"]
     return int(root.get("totalCnt") or 0), _aslist(root.get("cgmExpc")), src
 
 
@@ -2157,6 +2350,11 @@ def _nts_item(it):
     m = re.search(r"ntstDcmId=([0-9]+)", link)
     return dict(no=(it.get("안건번호") or "").strip(), title=(it.get("안건명") or "").strip(), date=it.get("해석일자", ""),
                 ntstDcmId=m.group(1) if m else None, link=link)
+
+
+def _nts_key(x):
+    """예규 한 건의 열쇠. 안건번호가 같은 다른 예규가 있다(2026-12-06 실측: '익금불산입' 본문 224건 중 안건번호 223종) → ntstDcmId 우선."""
+    return x["ntstDcmId"] or x["link"] or x["no"]
 
 
 def nts_search(query, scope="both", display=20, page=1, sort="ddes", refresh=False):
@@ -2173,7 +2371,7 @@ def nts_search(query, scope="both", display=20, page=1, sort="ddes", refresh=Fal
     totals, notes, sources, merged = {}, [], [], {}
 
     def add(it, label):
-        k = it["no"] or it["link"]
+        k = _nts_key(it)
         merged.setdefault(k, dict(it, matched=[]))
         if label not in merged[k]["matched"]:
             merged[k]["matched"].append(label)
@@ -2206,12 +2404,23 @@ def nts_search(query, scope="both", display=20, page=1, sort="ddes", refresh=Fal
             else:
                 totals["body_and_terms"] = use
                 def term_rows(t):
-                    pages = range(1, -(-per[t] // PAGE) + 1) if per[t] else []
-                    rows = {}
-                    for _, items, _ in (_nts_page(t, 2, PAGE, pg, sort, refresh) for pg in pages):
-                        for it in items:
-                            x = _nts_item(it); rows[x["no"] or x["link"]] = x
-                    return rows
+                    # 서로 다른 예규 수가 totalCnt와 다르면(페이지 사이 중복·누락) 한 번 새로 받는다(2026-12-06 리뷰 F3).
+                    # 두 번 받아 같은 예규들이면 원천 목록의 중복 행으로 보고 경고만 남기고, 다르면 멈춘다(리뷰 V5)
+                    want, prev = per[t], None
+                    for i, fresh in enumerate((refresh, True)):
+                        if i:
+                            want = _nts_page(t, 2, 1, 1, sort, True)[0]
+                        rows = {}
+                        for _, items, _ in (_nts_page(t, 2, PAGE, pg, sort, fresh) for pg in (range(1, -(-want // PAGE) + 1) if want else [])):
+                            for it in items:
+                                x = _nts_item(it); rows[_nts_key(x)] = x
+                        if len(rows) == want:
+                            return rows
+                        if prev is not None and prev == (want, set(rows)):
+                            _dup_warn(f"예규 본문 검색 '{t}'", want, len(rows))
+                            return rows
+                        prev = (want, set(rows))
+                    raise LookupError(f"예규 본문 검색 '{t}' {want}건 중 서로 다른 예규 {len(rows)}건만 받음(페이지 사이 중복·누락). 다시 받아도 달라 멈춤. 잠시 뒤 refresh로 다시 조회")
                 with ThreadPoolExecutor(WORKERS) as pool:
                     sets = dict(zip(use, pool.map(term_rows, use)))
                 keys = set.intersection(*(set(r) for r in sets.values()))
@@ -2223,9 +2432,10 @@ def nts_search(query, scope="both", display=20, page=1, sort="ddes", refresh=Fal
     items = sorted(merged.values(), key=lambda x: x["date"], reverse=(sort == "ddes"))
     if scope == "both" and isinstance(totals.get("body"), int) and totals["body"] > totals.get("title", 0):
         notes.append(f"본문 검색 {totals['body']}건 중 제목 검색에 걸리는 것은 {totals['title']}건. 제목 검색만 하면 나머지를 놓친다.")
-    return dict(query=query, terms=terms, scope=scope, totals=totals, page=page, display=display, items=items, note=" / ".join(notes),
+    out = dict(query=query, terms=terms, scope=scope, totals=totals, page=page, display=display, items=items, note=" / ".join(notes),
                 how_to_read="본문 교집합에 실제 사용한 단어는 totals.body_and_terms와 note를 확인한다. 상한 초과로 제외한 단어까지 AND 검증한 결과가 아니다. 각 건 본문은 nts_pack(ids=[ntstDcmId…])으로 받는다. 목록만으로 인용 금지.",
                 source=sources)
+    return _front(out, "query", "terms", "scope", "note", "how_to_read", "totals")
 
 # ---------- 국세청 예규 본문(taxlaw.nts.go.kr) : 요약표·본문 묶음 ----------
 NTS_CACHE = CACHE_DIR / "nts"
@@ -2235,8 +2445,9 @@ NTS_PACK_MAX = 20  # 한 번에 받는 예규 수 상한(국세청 사이트 대
 def _nts_strip(h):
     if not h:
         return ""
-    h = re.sub(r"<br\s*/?>", "\n", h)
-    h = re.sub(r"</(p|div|tr|li)>", "\n", h)
+    h = re.sub(r"<br\s*/?>", "\n", h, flags=re.I)
+    h = re.sub(r"</\s*(p|div|tr|li)\s*>", "\n", h, flags=re.I)
+    h = re.sub(r"</\s*t[dh]\s*>", " | ", h, flags=re.I)  # 표의 칸 글자가 붙지 않게(2026-12-06 리뷰 F10). 대문자·공백 태그도(V18)
     h = re.sub(r"<[^>]+>", "", h)
     import html as _html
     return re.sub(r"\n{3,}", "\n\n", _html.unescape(h)).strip()
@@ -2294,6 +2505,7 @@ def _nts_section(text, heads, stops, n):
 
 
 _PACK_MARK = "<!-- lawkit nts_pack -->"
+_NTS_NO_QUERY = "(질의내용을 읽지 못함: 원문 링크 확인)"  # 응답에 질의내용이 없거나 읽는 형식(HTML)이 아님. '없음'으로 읽히지 않게(2026-12-06 리뷰 F10)
 _WIN_DEVICE = re.compile(r"(?i)^(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3]|conin\$|conout\$)(\..*)?$")
 _SHORT_NAME = re.compile(r"[A-Za-z0-9_$!#%&'()@^{}~-]{1,7}~[0-9]{1,7}(?:\.[A-Za-z0-9_$!#%&'()@^{}~-]{0,3})?")  # Windows 8.3 짧은 이름 꼴
 _AGENT_FILES = {"claude.md", "claude.local.md", "agents.md", "agents.override.md", "gemini.md"}  # 에이전트가 자동으로 읽는 지시 파일(Codex는 AGENTS.override.md를 먼저 읽는다)
@@ -2381,7 +2593,7 @@ def _unit_pack_out():
 
 
 def nts_pack(ids, out, full=False, refresh=False):
-    """예규 여러 건을 받아 파일 하나로 쓴다. full=False면 요약표(사실관계·질의요지·요지 앞부분, 후보 고르기용),
+    """예규 여러 건을 받아 파일 하나로 쓴다. full=False면 요약표(사실관계·질의요지·요지·회신 앞부분, 후보 고르기용),
     full=True면 본문 전체(인용·리뷰어 공유용). 같은 예규는 캐시에서 즉시 나온다. 결과 파일 경로와 건별 성공 여부를 돌려준다."""
     target = _pack_out(out)
     ids = [str(i) for i in dict.fromkeys(ids)]
@@ -2399,16 +2611,16 @@ def nts_pack(ids, out, full=False, refresh=False):
     if full:
         lines.append(f"# 국세청 예규 본문 묶음 ({len(docs)}건)\n")
         for d in docs:
-            lines += [f"## {d['no']} ({d['date']}) {d['title']}", f"- 원문: {d['link']}", f"- ntstDcmId: {d['id']}", "", "### 요지", d["gist"], "", "### 회신·결정", d["reply"], "", "### 질의내용 전문", d["query_text"] or "(없음)", "", "---", ""]
+            lines += [f"## {d['no']} ({d['date']}) {d['title']}", f"- 원문: {d['link']}", f"- ntstDcmId: {d['id']}", "", "### 요지", d["gist"], "", "### 회신·결정", d["reply"], "", "### 질의내용 전문", d["query_text"] or _NTS_NO_QUERY, "", "---", ""]
     else:
-        lines.append(f"# 국세청 예규 요약표 ({len(docs)}건) — 후보 고르기용. 인용은 본문 전체를 읽은 뒤에만\n")
+        lines.append(f"# 국세청 예규 요약표 ({len(docs)}건): 후보 고르기용. 인용은 본문 전체를 읽은 뒤에만\n")
         lines.append("판정 칸: 관련 / 애매(본문을 연다) / 무관(사유). 무관으로 버린 건도 이 파일에 남는다.\n")
         for d in docs:
             fact = _nts_section(d["query_text"], [r"사실\s*관계"], [r"\n\s*\d\.\s", r"질의\s*요지", r"질의\s*내용"], 350)
             ask = _nts_section(d["query_text"], [r"질의\s*요지", r"질의\s*내용"], [r"\n\s*\d\.\s", r"관련\s*법령", r"회신"], 250)
             flat = lambda x, n: re.sub(r"\s+", " ", x or "").strip()[:n]
             if not fact:
-                fact = "(소제목 없음, 질의 앞부분) " + flat(d["query_text"], 350) if d["query_text"] else "(질의내용 전문 없음)"
+                fact = "(소제목 없음, 질의 앞부분) " + flat(d["query_text"], 350) if d["query_text"] else _NTS_NO_QUERY
             lines += [f"## {d['no']} ({d['date']})", f"- 제목: {d['title']}", f"- ntstDcmId: {d['id']}",
                       f"- 사실관계: {fact}", f"- 질의요지: {ask or '-'}", f"- 요지: {flat(d['gist'], 250)}", f"- 회신 앞부분: {flat(d['reply'], 250)}", "- 판정: ", ""]
     tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -2424,7 +2636,7 @@ def nts_pack(ids, out, full=False, refresh=False):
 # ---------- MCP (stdio JSON-RPC, 외부 라이브러리 없음) ----------
 _REFRESH = dict(type="boolean", description="캐시를 무시하고 다시 받는다(개정 직후)")
 TOOLS = [
-    dict(name="law_articles", description="명시한 (name, jo, efYd) 목록의 조문 전문을 한 번에 조회. 항목마다 기준일 YYYYMMDD 필수, 1~30건(기술 한도, 초과는 나눠 호출). 내부는 기존 law_article 순차 실행이며 원문·메타데이터 그대로 반환. items의 개별 status/error를 확인할 것. 다른 요청 실패가 성공 원문을 지우지 않는다. HTTP 절감·독해·법적 적용·연혁 전수 확인을 뜻하지 않는다.",
+    dict(name="law_articles", description="명시한 (name, jo, efYd) 목록의 조문 전문을 한 번에 조회. 항목마다 기준일 YYYYMMDD 필수, 1~30건(기술 한도, 초과는 나눠 호출). 내부는 law_article을 병렬 실행하고 결과는 요청 순서를 유지하며 원문·메타데이터 그대로 반환. items의 개별 status/error를 확인할 것. 다른 요청 실패가 성공 원문을 지우지 않는다. HTTP 절감·독해·법적 적용·연혁 전수 확인을 뜻하지 않는다.",
          inputSchema=dict(type="object", properties=dict(requests=dict(type="array", minItems=1, maxItems=30,
              items=dict(type="object", properties=dict(name=dict(type="string"), jo=dict(type="string"), efYd=dict(type="string", pattern="^[0-9]{8}$")),
                         required=["name", "jo", "efYd"], additionalProperties=False)), refresh=_REFRESH), required=["requests"])),
@@ -2432,15 +2644,15 @@ TOOLS = [
          inputSchema=dict(type="object", properties=dict(name=dict(type="string"), jo=dict(type="string"), efYd=dict(type="string"), refresh=_REFRESH), required=["name", "jo"])),
     dict(name="law_addenda", description="공포판 부칙 원문. mst=관련 개정 공포판(law_versions의 공포번호·공포일로 확인) 또는 efYd=요청 검토 기준일 중 하나만 지정. 현재 조문의 MST가 다른 개정 부칙까지 포함하지는 않음. 둘 다 생략하면 기존 현행 표시 공포판 사용. 법령명·공포정보 대조이며 법적 적용 검증 아님. selected_efYd와 공포판 efYd는 구분. require=AND, keywords=OR, last/limit/max_chars의 누락 범위는 coverage에 표시. 빈 결과는 부칙 미확인으로 적을 것.",
          inputSchema=dict(type="object", properties=dict(name=dict(type="string"), mst=dict(type="string"), efYd=dict(type="string"), require=dict(type="array", items=dict(type="string")), keywords=dict(type="array", items=dict(type="string")), last=dict(type="integer"), limit=dict(type="integer"), max_chars=dict(type="integer"), refresh=_REFRESH), required=["name"])),
-    dict(name="law_grep", description="선택 시행판 전문의 조문 키워드 검색. keywords 배열, mode=any|all, efYd=요청 검토 기준일 YYYYMMDD, 생략하면 오늘까지 시행된 판. law_article과 같은 시행일 본문 경로. 전체 조문을 검색한 matched_total과 반환 matched, limit 잘림 truncated를 구분한다. snippets는 발췌이므로 결론 조문은 law_article로 원문 조회. 서식 의무는 법·령·규칙을 각각 확인.",
+    dict(name="law_grep", description="선택 시행판 전문의 조문 키워드 검색. keywords 배열, mode=any|all, efYd=요청 검토 기준일 YYYYMMDD, 생략하면 오늘까지 시행된 판. law_article과 같은 시행일 본문 경로. 전체 조문을 검색한 matched_total과 반환 matched, limit 잘림 truncated를 구분한다. snippets는 발췌이므로 결론 조문은 law_article로 원문 조회. 가산세·명세서 제출 의무는 법·시행령·시행규칙을 각각 확인.",
          inputSchema=dict(type="object", properties=dict(name=dict(type="string"), keywords=dict(type="array", items=dict(type="string")), mode=dict(type="string", enum=["any", "all"]), efYd=dict(type="string"), limit=dict(type="integer"), refresh=_REFRESH), required=["name", "keywords"])),
     dict(name="law_versions", description="법령의 시행일 연혁 전체(eflaw, 미시행 판 포함). law_article/law_grep의 efYd로 특정 판을 열 때 시행일을 여기서 고른다.",
          inputSchema=dict(type="object", properties=dict(name=dict(type="string"), refresh=_REFRESH), required=["name"])),
-    dict(name="law_refs", description="조문 안의 참조 조문(같은 법·다른 법)과 위임 문구('대통령령으로 정하는')를 추출. 같은 법 참조는 제목·첫 200자를 붙인다.",
+    dict(name="law_refs", description="조문 안의 참조 조문과 위임 문구('대통령령으로 정하는')를 추출. refs마다 law(어느 법령의 조인지)와 basis(그렇게 본 근거: 「」·'법'·'영'·'같은 법'·앞 인용에 이어짐 등). 조회한 법령 자신의 조는 제목·첫 200자를 붙인다. 법령을 정하지 못한 조는 law=null·unresolved=true라 원문으로 확인한다.",
          inputSchema=dict(type="object", properties=dict(name=dict(type="string"), jo=dict(type="string"), efYd=dict(type="string"), refresh=_REFRESH), required=["name", "jo"])),
     dict(name="nts_search", description="국세청 예규를 제목+본문으로 검색하고 단어별 교집합을 낸다. query=검색어, scope=both(기본)|title|body, display≤100, page, sort=ddes(최신순)|dasc. 결과마다 matched(제목/본문)·ntstDcmId. 본문은 nts_pack으로 받아 읽고 인용.",
          inputSchema=dict(type="object", properties=dict(query=dict(type="string"), scope=dict(type="string", enum=["both", "title", "body"]), display=dict(type="integer"), page=dict(type="integer"), sort=dict(type="string", enum=["ddes", "dasc"]), refresh=_REFRESH), required=["query"])),
-    dict(name="nts_pack", description="국세청 예규 여러 건(ids=ntstDcmId 배열, 20건까지)을 받아 파일 하나(out=경로)로 쓴다. full=false면 요약표(사실관계·질의요지·요지 앞부분: 후보 고르기용), full=true면 본문 전체(인용·리뷰어 공유용). 한 번 받은 예규는 캐시에서 즉시 나온다.",
+    dict(name="nts_pack", description="국세청 예규 여러 건(ids=ntstDcmId 배열, 20건까지)을 받아 파일 하나(out=경로)로 쓴다. full=false면 요약표(사실관계·질의요지·요지·회신 앞부분: 후보 고르기용), full=true면 본문 전체(인용·리뷰어 공유용). 한 번 받은 예규는 캐시에서 즉시 나온다.",
          inputSchema=dict(type="object", properties=dict(ids=dict(type="array", items=dict(type="string")), out=dict(type="string"), full=dict(type="boolean"), refresh=_REFRESH), required=["ids", "out"])),
     dict(name="ordin_versions", description="자치법규(조례·규칙) 판 목록(연혁, 폐지 판 포함). name=지자체명을 넣은 조례 이름(법제처 표기, 공백 무시). 이름이 같은 판이 있는 자치법규ID의 판을 모두 준다(같은 ID면 옛 이름 판 포함). 같이 검색된 다른 ID(옛 이름 조례 등)는 others. ordin_article의 efYd·ordinId를 고를 때 쓴다.",
          inputSchema=dict(type="object", properties=dict(name=dict(type="string"), refresh=_REFRESH), required=["name"])),
@@ -2449,7 +2661,74 @@ TOOLS = [
 ]
 
 
+_TOOL_BY_NAME = {t["name"]: t for t in TOOLS}
+_INSTRUCTIONS = """lawkit은 법제처 Open API로 세법 조문·부칙·국세청 예규·조례를 기준일 판으로 조회한다. 판례·심판례·법령해석례·별표 본문과 일반 법령 질문은 Korean Law MCP(연결돼 있으면)를 쓴다.
+- 기준일 판: law_versions로 시행일을 확인하고 law_grep(키워드)·law_article(조문)에 efYd를 준다. efYd를 생략하면 오늘까지 시행된 판이다.
+- 국세청 예규: nts_search로 찾고 nts_pack으로 요약표나 본문 전체를 받아 읽는다. 목록만으로 인용하지 않는다.
+- 조례: ordin_versions로 판을 확인하고 ordin_article에 efYd를 준다.
+- 결과의 lawkit_warnings·warnings·note·coverage를 먼저 읽는다. 빈 결과(부칙 0건, 검색 0건)는 '없음'이 아니라 '미확인'으로 적는다.
+- 결론에 쓰는 조문은 law_article(조례는 ordin_article)로 원문을 다시 열어 확인한다."""
+
+
+def _check_args(name, a):
+    """MCP 인자를 도구 스키마로 검사한다(2026-12-06 리뷰 F11). 필수 인자와 타입을 보고, 모르는 인자는 빼고 경고한다(V4: 0.3.3은 조용히 무시했다).
+    문자열 하나는 배열로 감싸고, 정수 모양 문자열은 정수로, 숫자는 문자열 칸에서 글자로 바꾼다.
+    불리언 칸은 true/false만 받는다(문자열 "false"가 참이 되지 않게). efYd ""·null은 생략으로 본다."""
+    t = _TOOL_BY_NAME.get(name)
+    if t is None:
+        raise ValueError("unknown tool " + repr(name)[:100])
+    if not isinstance(a, dict):
+        raise ValueError(f"{name}: arguments는 객체여야 함")
+    schema = t["inputSchema"]
+    props, required = schema.get("properties", {}), schema.get("required", [])
+    a = dict(a)
+    for k in [k for k in a if k not in props]:  # 대소문자만 틀린 인자(efyd)는 맞는 이름으로 받는다. 버리면 기준일 없이 오늘 판이 나온다(2026-12-06 리뷰 D7)
+        same = [p for p in props if isinstance(k, str) and p.lower() == k.lower()]
+        if len(same) == 1 and same[0] not in a:
+            _warn(f"{name}: 인자 {k}를 {same[0]}로 받음")
+            a[same[0]] = a.pop(k)
+    a = {k: v for k, v in a.items() if not (v is None and k not in required) and not (k == "efYd" and v == "")}
+    unknown = sorted(k for k in a if k not in props)
+    if unknown:  # 오류로 막으면 0.3.3에서 되던 호출이 깨지고, 조용히 버리면 모델이 그 인자가 반영된 줄 안다
+        _warn(f"{name}: 모르는 인자 {', '.join(str(k)[:40] for k in unknown)}는 무시함. 쓸 수 있는 인자: {', '.join(props)}")
+        a = {k: v for k, v in a.items() if k in props}
+    missing = [k for k in required if k not in a]
+    if missing:
+        raise ValueError(f"{name}: 필수 인자 없음: {', '.join(missing)}")
+    out = {}
+    for k, v in a.items():
+        p, typ = props[k], props[k].get("type")
+        if typ == "string":
+            if isinstance(v, bool) or not isinstance(v, (str, int)):
+                raise ValueError(f"{name}.{k}: 문자열이어야 함")
+            v = str(v)
+        elif typ == "integer":
+            if isinstance(v, str) and re.fullmatch(r"\s*-?[0-9]+\s*", v):
+                v = int(v)
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise ValueError(f"{name}.{k}: 정수여야 함")
+        elif typ == "boolean":
+            if not isinstance(v, bool):
+                raise ValueError(f"{name}.{k}: true 또는 false여야 함(문자열 \"false\"는 받지 않음)")
+        elif typ == "array":
+            if isinstance(v, str):
+                v = [v]
+            if not isinstance(v, list):
+                raise ValueError(f"{name}.{k}: 배열이어야 함")
+            if p.get("items", {}).get("type") == "string":
+                if any(isinstance(x, bool) or not isinstance(x, (str, int)) for x in v):
+                    raise ValueError(f"{name}.{k}: 문자열 배열이어야 함")
+                v = [str(x) for x in v]
+        if "enum" in p and v not in p["enum"]:
+            raise ValueError(f"{name}.{k}: {', '.join(p['enum'])} 중 하나여야 함")
+        out[k] = v
+    if name == "nts_search" and out.get("page", 1) < 1:
+        raise ValueError("nts_search.page는 1 이상이어야 함")
+    return out
+
+
 def _call(name, a):
+    a = _check_args(name, a)
     r = bool(a.get("refresh"))
     if name == "law_articles":
         return law_articles(a["requests"], a.get("refresh", False))
@@ -2488,17 +2767,17 @@ def handle_rpc(line):
     if method == "initialize":
         want = str(params.get("protocolVersion", ""))
         ver = want if want in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0]
-        return dict(jsonrpc="2.0", id=mid, result=dict(protocolVersion=ver, capabilities=dict(tools={}), serverInfo=dict(name="lawkit", version="0.3.3")))
+        return dict(jsonrpc="2.0", id=mid, result=dict(protocolVersion=ver, capabilities=dict(tools={}), serverInfo=dict(name="lawkit", version=__version__), instructions=_INSTRUCTIONS))
     if mid is None or (isinstance(method, str) and method.startswith("notifications/")):
         return None
     if method == "tools/list":
         return dict(jsonrpc="2.0", id=mid, result=dict(tools=TOOLS))
     if method == "tools/call":
         try:
-            res = _call(params.get("name"), params.get("arguments") or {})
+            res = _with_warnings(lambda: _call(params.get("name"), params.get("arguments") or {}))
             return dict(jsonrpc="2.0", id=mid, result=dict(content=[dict(type="text", text=json.dumps(res, ensure_ascii=False, indent=1))]))
         except Exception as e:  # ConfigError·LookupError·ValueError·RuntimeError 전부 도구 오류로
-            return dict(jsonrpc="2.0", id=mid, result=dict(content=[dict(type="text", text=f"[lawkit 오류] {type(e).__name__}: {e}")], isError=True))
+            return dict(jsonrpc="2.0", id=mid, result=dict(content=[dict(type="text", text=f"[lawkit 오류] {type(e).__name__}: {e}" + _warn_tail(getattr(e, "lawkit_warnings", None)))], isError=True))
     if method == "ping":
         return dict(jsonrpc="2.0", id=mid, result={})
     return dict(jsonrpc="2.0", id=mid, error=dict(code=-32601, message="method not found: " + repr(method)[:100]))
@@ -2535,6 +2814,15 @@ def _cache_key_free():
     """캐시 전체에 인증키가 없는지. 가리개(_scrub_oc) 하나로만 보면 가리개가 못 바꾸는 꼴을 놓치므로 세 가지로 본다
     (2026-12-05 3차 독립 리뷰 S2): 가리개가 더 바꿀 것 0, 아는 키 글자 그대로 0, 값을 가리지 않은 OC= 꼴 0."""
     con = _db()
+    if con is None:  # 키가 나갔다는 뜻이 아니므로 거짓(FAIL) 대신 이유를 단 오류(ERR)로 보인다(2026-12-06 리뷰 V14)
+        raise RuntimeError(f"캐시를 열지 못해 검사 못 함({CACHE_DIR / 'cache.sqlite'})")
+    try:
+        return _cache_key_free_con(con)
+    finally:
+        _close(con)
+
+
+def _cache_key_free_con(con):
     rows = [v for (v,) in con.execute("SELECT v FROM c WHERE instr(v, 'OC') > 0 OR instr(v, 'oc') > 0 OR instr(v, 'Oc') > 0 OR instr(v, 'oC') > 0")]
     if any(_scrub_oc(v) != v for v in rows):
         return False
@@ -2543,6 +2831,273 @@ def _cache_key_free():
         return False
     raw = re.compile(r"(?i)(?<![a-z0-9])oc(?:=|%3d|%253d|\\u003d)(?!\*\*\*)")
     return not any(raw.search(v) for v in rows)
+
+
+def _unit_v034_refs():
+    """F1·F5: 가짜 law_article로 참조 조문의 법령과 위임 문구를 본다."""
+    g = globals()
+    old = g["law_article"]
+    texts = {
+        ("법인세법 시행령", "제89조"): "제89조(시가) ① 법 제52조제2항에 따른 시가는 제88조에 따른다. 「조세특례제한법」 제10조 및 같은 법 제11조를 준용하고, "
+                                     "이 영 제90조와 부칙 제2조를 따른다. 「상속세 및 증여세법」 제38조와 같은 법 시행령 제28조제3항부터 제7항까지, 제29조제2항, 제29조의2제1항ㆍ제2항 및 제32조의2를 준용한다. 이자율은 대통령령으로 정하는 이자율로 하며 세부 사항은 기획재정부령으로 정한다. 같은 영 제3조",
+        ("법인세법 시행규칙", "제43조"): "제43조(이자율) 영 제89조제3항 및 법 제52조, 「소득세법」 제20조 및 제21조ㆍ제22조에 따른다. 시ㆍ도 조례로 정하는 바에 따른다.",
+        ("법인세법", "제52조"): "제52조(부당행위계산의 부인) 법 제1조에 따른다. 이 법 제53조를 본다.",
+    }
+
+    def fake(name, jo, efYd=None, refresh=False):
+        t = texts.get((name, jo), f"{jo}({name} {jo} 제목) 본문")
+        return dict(name=name, jo=jo, version="v", link="l", articles=[dict(title=f"{name} {jo} 제목", text=t)])
+    try:
+        g["law_article"] = fake
+        r = law_refs("법인세법 시행령", "제89조")
+        got = {(x["law"], x["jo"]) for x in r["refs"]}
+        a = (("법인세법", "제52조") in got and ("법인세법 시행령", "제88조") in got and ("조세특례제한법", "제10조") in got
+             and ("조세특례제한법", "제11조") in got and ("법인세법 시행령", "제90조") in got and ("법인세법 시행령", "제11조") not in got
+             and ("법인세법 시행령", "제52조") not in got and (None, "제2조") in got and ("법인세법 시행령", "제3조") not in got)
+        a &= all(("title" in x) == (x["law"] == "법인세법 시행령") for x in r["refs"])
+        a &= all((("상속세 및 증여세법 시행령", j) in got) and (("법인세법 시행령", j) not in got) for j in ("제28조", "제29조", "제29조의2", "제32조의2"))
+        a &= ("상속세 및 증여세법", "제38조") in got and ("상속세 및 증여세법 시행령", "제3조") in got  # 같은 법 시행령 뒤의 같은 영(V2)
+        a &= any(x["jo"] == "제2조" and x.get("unresolved") and "title" not in x for x in r["refs"])
+        d = r["delegations"]
+        b = bool(d) and d[0].startswith("대통령령으로 정하는 이자율") and any("기획재정부령으로 정한다" in x for x in d)
+        r2 = law_refs("법인세법 시행규칙", "제43조")
+        got2 = {(x["law"], x["jo"]): x["basis"] for x in r2["refs"]}
+        c = (got2.get(("법인세법 시행령", "제89조")) == "영" and got2.get(("법인세법", "제52조")) == "법" and got2.get(("소득세법", "제20조")) == "「」"
+             and got2.get(("소득세법", "제21조", )) == "앞 인용에 이어짐(원문 확인)" and got2.get(("소득세법", "제22조")) == "앞 인용에 이어짐(원문 확인)"
+             and any("조례로 정하는" in x for x in r2["delegations"]))
+        r3 = law_refs("법인세법", "제52조")
+        got3 = {(x["law"], x["jo"]) for x in r3["refs"]}
+        e = (None, "제1조") in got3 and ("법인세법", "제53조") in got3
+        # V2·V15·V16: 미확인 인용에 이어진 조, 동법 시행령, 같은 법 시행령 뒤 같은 영, '품목' 같은 낱말, 앞 글자 없는 '부령'
+        texts[("소득세법 시행령", "제1조")] = ("제1조(예시) 같은 법 제11조 및 제12조, 부칙 제2조 및 제3조, 동법 시행령 제5조, "
+                                          "「조세특례제한법」 제5조와 동법 시행령 제6조 및 같은 영 제7조, 같은 법 제8조, 품목 제9조. 총리령 또는 부령으로 정한다.")
+        r4 = law_refs("소득세법 시행령", "제1조")
+        got4 = {(x["law"], x["jo"]): x["basis"] for x in r4["refs"]}
+        f = (got4.get((None, "제11조")) == "같은 법" and got4.get((None, "제12조")) == "미확인 인용에 이어짐"
+             and got4.get((None, "제3조")) == "미확인 인용에 이어짐" and got4.get((None, "제5조")) == "동법 시행령"
+             and got4.get(("조세특례제한법 시행령", "제6조")) == "동법 시행령" and got4.get(("조세특례제한법 시행령", "제7조")) == "같은 영"
+             and got4.get(("조세특례제한법", "제8조")) == "같은 법" and got4.get(("소득세법 시행령", "제9조")) == "접두어 없음"
+             and not any(j in ("제12조", "제3조", "제5조") and law == "소득세법 시행령" for law, j in got4)
+             and any(x.startswith("부령으로 정한다") for x in r4["delegations"]))
+        return a and b and c and e and f
+    finally:
+        g["law_article"] = old
+
+
+def _unit_v034_nts():
+    """F2·F3: 오류 응답은 오류, 안건번호가 같아도 ntstDcmId가 다르면 다른 예규."""
+    g = globals()
+    old_get, old_page = g["_get"], g["_nts_page"]
+    try:
+        g["_get"] = lambda *a, **k: ({"result": "사용자 정보 검증에 실패하였습니다."}, "u")
+        a = all("예상 형식이 아님" in m and "사용자 정보 검증에 실패" in m for m in (_catch(nts_search, *q) for q in (("가지급금",), ("가지급금 인정이자", "body"))))
+        old_env = os.environ.get("LAW_OC")
+        try:  # 짧은 숫자 키도 오류문에서 가리고, 가린 뒤 자른다(D5·D6)
+            os.environ["LAW_OC"] = "123456"
+            m1, m2 = _resp_brief({"result": "x" * 117 + "123456"}), _resp_brief({"zz": "키 123456 끝"})
+            a &= "123" not in m1 and "123456" not in m2 and "***" in m2
+        finally:
+            if old_env is None:
+                os.environ.pop("LAW_OC", None)
+            else:
+                os.environ["LAW_OC"] = old_env
+        g["_get"] = old_get
+
+        def item(i, no):
+            return {"안건번호": no, "안건명": f"t{i}", "해석일자": f"2026010{i}", "법령해석상세링크": f"https://x/?ntstDcmId={100 + i}"}
+        rows = {"alpha": [item(1, "같은번호"), item(2, "같은번호"), item(3, "다른번호")], "beta": [item(1, "같은번호"), item(2, "같은번호")],
+                "gamma": [item(1, "같은번호"), item(1, "같은번호")]}
+        g["_nts_page"] = lambda t, sv, display, page, sort, refresh: (len(rows[t]), rows[t][:display] if page == 1 else [], "s")
+        r = nts_search("alpha beta", scope="body")
+        b = r["totals"]["body"] == 2 and sorted(x["ntstDcmId"] for x in r["items"]) == ["101", "102"]
+        r2 = _with_warnings(lambda: nts_search("alpha gamma", scope="body"))  # 원천에 같은 예규가 두 번(V5)
+        b &= r2["totals"]["body"] == 1 and any("중복 행을 빼고 진행함" in x for x in r2.get("lawkit_warnings", []))
+        b &= list(r)[:6] == ["query", "terms", "scope", "note", "how_to_read", "totals"]
+        return a and b
+    finally:
+        g["_get"], g["_nts_page"] = old_get, old_page
+
+
+def _unit_v034_pages():
+    """F3·V5: 받은 건수는 맞는데 서로 다른 판이 모자라면 refresh로 한 번 새로 받는다. 두 번 같으면 중복만 빼고 경고, 다르면 오류."""
+    g = globals()
+    old_get = g["_get"]
+    calls = []
+
+    def rows(dup, at=99):
+        r = [{"법령명한글": "예시법", "법령일련번호": str(1000 + i), "시행일자": f"2012{i % 12 + 1:02d}01", "법령ID": "9"} for i in range(150)]
+        if dup:
+            r[at] = dict(r[at + 1])  # 1쪽 끝에 2쪽 첫 행이 겹치고 원래 행이 빠짐
+        return r
+
+    def fake(path, params, ttl, refresh=False, valid=None, fix=True, shift=False):
+        calls.append(refresh)
+        r = rows(dup=not (refresh and fix), at=49 if (shift and refresh) else 99)
+        p = params.get("page", 1)
+        return {"LawSearch": {"totalCnt": "150", "law": r[(p - 1) * PAGE: p * PAGE]}}, "u"
+    try:
+        _SEARCH_MEMO.clear()
+        g["_get"] = fake
+        a = len(_search_all_fetch("예시법", "eflaw", ("예시법", "eflaw"), False)) == 150 and True in calls
+        g["_get"] = lambda *x, **k: fake(*x, **k, fix=False)
+        w = _with_warnings(lambda: dict(n=len(_search_all_fetch("예시법", "eflaw", ("예시법", "eflaw2"), False))))
+        b = w["n"] == 149 and any("중복 행을 빼고 진행함" in x for x in w.get("lawkit_warnings", [])) and ("예시법", "eflaw2") not in _SEARCH_MEMO
+        g["_get"] = lambda *x, **k: fake(*x, **k, fix=False, shift=True)
+        b &= "다시 받아도 달라" in _catch(_search_all_fetch, "예시법", "eflaw", ("예시법", "eflaw3"), False)
+
+        def ordin(path, params, ttl, refresh=False, valid=None, fix=True, shift=False):
+            calls.append(refresh)
+            r = [{"자치법규일련번호": str(2000 + i), "시행일자": f"2012{i % 12 + 1:02d}01", "자치법규ID": "7"} for i in range(150)]
+            if not (refresh and fix):
+                at = 49 if (shift and refresh) else 99
+                r[at] = dict(r[at + 1])
+            p = params.get("page", 1)
+            return {"OrdinSearch": {"totalCnt": "150", "law": r[(p - 1) * PAGE: p * PAGE]}}, "u"
+        calls.clear()
+        g["_get"] = ordin
+        c = len(_ordin_search_all("예시 조례")[0]) == 150 and True in calls
+        g["_get"] = lambda *x, **k: ordin(*x, **k, fix=False)
+        w = _with_warnings(lambda: dict(r=_ordin_search_all("예시 조례")))
+        d = len(w["r"][0]) == 149 and w["r"][1] == 149 and any("중복 행을 빼고 진행함" in x for x in w.get("lawkit_warnings", []))
+        g["_get"] = lambda *x, **k: ordin(*x, **k, fix=False, shift=True)
+        d &= "서로 다른 판은 149건" in _catch(_ordin_search_all, "예시 조례") and "다시 받아도 달라" in _catch(_ordin_search_all, "예시 조례")
+        return a and b and c and d
+    finally:
+        g["_get"] = old_get
+        _SEARCH_MEMO.clear()
+
+
+def _unit_v034_pub_order():
+    """판 선택: 기준일까지 시행된 판 중 시행일·공포일·MST 순으로 최신을 고르고, 판 사이 경고는 달지 않는다(F4 경고는 0.3.4에서 뺌)."""
+    g = globals()
+    old = g["law_versions"]
+    vers = [dict(mst="10", efYd="20250701", pubDate="20241231", pubNo="1"), dict(mst="11", efYd="20250314", pubDate="20250314", pubNo="2"),
+            dict(mst="9", efYd="20250101", pubDate="20241231", pubNo="1")]
+    try:
+        g["law_versions"] = lambda name, refresh=False: dict(versions=list(vers))
+        s1, n1 = _select_effective("예시법", "20250801")
+        s2, n2 = _select_effective("예시법", "20250401")
+        return s1["mst"] == "10" and s2["mst"] == "11" and "warning" not in s1 and "warning" not in s2 and "warnings" not in n1
+    finally:
+        g["law_versions"] = old
+
+
+class _FakeResp:
+    def __init__(self, b):
+        self.b = b
+
+    def read(self):
+        return self.b
+
+
+def _unit_v034_cache():
+    """F7·F12: 깨진 캐시 파일, 캐시 쓰기 실패, 깨진 바이트."""
+    import tempfile
+    g = globals()
+    old = dict(CACHE_DIR=g["CACHE_DIR"], urlopen=urllib.request.urlopen, done=_CACHE_SCRUB["done"], db=g["_db"])
+    old_env = os.environ.get("LAW_OC")
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="lawkit_unit_"))
+    calls = []
+    body = json.dumps({"법령": {"기본정보": {"법령명_한글": "예시법"}}}, ensure_ascii=False).encode()
+    try:
+        os.environ["LAW_OC"] = "FAKEKEY_UNIT"
+        urllib.request.urlopen = lambda url, timeout=None: (calls.append(1), _FakeResp(body))[1]
+        (tmp / "cache.sqlite").write_bytes(b"not a database " * 64)
+        g["CACHE_DIR"] = tmp
+        _CACHE_SCRUB["done"] = False
+        data = _with_warnings(lambda: dict(r=_get("lawService.do", dict(MST="1"), 3600, valid=_has_basic_info)[0]))
+        a = data["r"]["법령"]["기본정보"]["법령명_한글"] == "예시법" and any("캐시를 열지 못해" in w for w in data.get("lawkit_warnings", []))
+
+        class LockedCon:
+            def execute(self, sql, *args):
+                if sql.startswith("REPLACE"):
+                    raise sqlite3.OperationalError("database is locked")
+                return sqlite3.connect(":memory:").execute("SELECT NULL, NULL WHERE 0")
+
+            def commit(self):
+                pass
+        g["_db"] = lambda: LockedCon()
+        calls.clear()
+        data = _with_warnings(lambda: dict(r=_get("lawService.do", dict(MST="2"), 3600, valid=_has_basic_info)[0]))
+        b = len(calls) == 1 and any("저장하지 못함" in w for w in data.get("lawkit_warnings", []))
+        g["_db"] = old["db"]
+        good = tmp / "ok"
+        g["CACHE_DIR"] = good
+        _CACHE_SCRUB["done"] = False
+        broken = json.dumps({"법령": {"기본정보": {"법령명_한글": "예시법"}}}, ensure_ascii=False).encode().replace("예시".encode(), b"\xff\xfe")
+        urllib.request.urlopen = lambda url, timeout=None: (calls.append(1), _FakeResp(broken))[1]
+        calls.clear()
+        data = _with_warnings(lambda: dict(r=_get("lawService.do", dict(MST="3"), 3600)[0]))
+        data2 = _with_warnings(lambda: dict(r=_get("lawService.do", dict(MST="3"), 3600)[0]))
+        c = ("�" in data["r"]["법령"]["기본정보"]["법령명_한글"] and any("U+FFFD" in w for w in data.get("lawkit_warnings", []))
+             and len(calls) == 2 and "lawkit_warnings" in data2)
+        bad = tmp / "bad"
+        bad.mkdir()
+        (bad / "cache.sqlite").write_bytes(b"not a database " * 64)
+        g["CACHE_DIR"] = bad
+        _CACHE_SCRUB["done"] = False
+        urllib.request.urlopen = lambda url, timeout=None: _FakeResp(b'{"LawSearch":{"totalCnt":"0","law":[]}}')
+        txt = handle_rpc(json.dumps(dict(jsonrpc="2.0", id=9, method="tools/call", params=dict(name="law_versions", arguments=dict(name="예시법")))))["result"]["content"][0]["text"]
+        d = txt.startswith("[lawkit 오류]") and "[lawkit 경고] 캐시를 열지 못해" in txt
+        return a and b and c and d
+    finally:
+        g["CACHE_DIR"], g["_db"] = old["CACHE_DIR"], old["db"]
+        urllib.request.urlopen = old["urlopen"]
+        _CACHE_SCRUB["done"] = old["done"]
+        if old_env is None:
+            os.environ.pop("LAW_OC", None)
+        else:
+            os.environ["LAW_OC"] = old_env
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _unit_v034_args():
+    """F11: MCP 인자 검사."""
+    c = _check_args
+    a = c("law_grep", dict(name="부가가치세법", keywords="공제하지"))["keywords"] == ["공제하지"]
+    b = _raises(c, "law_versions", dict(name="x", refresh="false")) and _raises(c, "nts_pack", dict(ids=["1"], out="a.md", full="false"))
+    d = "efYd" not in c("law_article", dict(name="x", jo="제1조", efYd="")) and "efYd" not in c("ordin_article", dict(name="x", efYd=None))
+    w = _with_warnings(lambda: dict(r=c("law_article", dict(name="x", jo="제1조", efyd="20250101", foo=1))))
+    ws = w.get("lawkit_warnings", [])
+    e = ("필수" in _catch(c, "law_article", dict(name="x")) and w["r"].get("efYd") == "20250101" and "efyd" not in w["r"] and "foo" not in w["r"]
+         and any("efyd를 efYd로 받음" in x for x in ws) and any("모르는 인자 foo는 무시함" in x for x in ws))
+    f = _raises(c, "nts_search", dict(query="x", page=0)) and c("nts_search", dict(query="x", display="5"))["display"] == 5
+    h = c("nts_pack", dict(ids=[200000000000013380], out="a.md"))["ids"] == ["200000000000013380"] and _raises(c, "nts_search", dict(query="x", scope="all"))
+    i = handle_rpc(json.dumps(dict(jsonrpc="2.0", id=3, method="tools/call", params=dict(name="law_versions", arguments=dict(name="x", refresh="false")))))["result"]["isError"] is True
+    return a and b and d and e and f and h and i
+
+
+def _unit_v034_misc():
+    """F8·F9·F10·F13·F15·F18."""
+    g = globals()
+    old = g["law_article"]
+    try:
+        g["law_article"] = lambda **k: dict(ok=1)
+        r = law_articles([dict(name="x", jo="제1조", efYd="20250101")])
+        a = list(r)[:4] == ["requested_count", "succeeded_count", "failed_count", "all_requests_succeeded"]
+    finally:
+        g["law_article"] = old
+    init = handle_rpc(json.dumps(dict(jsonrpc="2.0", id=1, method="initialize", params=dict(protocolVersion="2025-06-18"))))["result"]
+    b = init["serverInfo"]["version"] == __version__ and "nts_pack" in init.get("instructions", "") and "미확인" in init["instructions"]
+    kst = (datetime.now(timezone.utc) + timedelta(hours=9)).strftime("%Y%m%d")
+    c = (_today() == kst and _today(datetime(2026, 12, 31, 15, 30, tzinfo=timezone.utc)) == "20270101"
+         and _today(datetime(2026, 12, 31, 14, 59, tzinfo=timezone.utc)) == "20261231")
+    d = _workers("0") == 1 and _workers("-1") == 1 and _workers("abc") == 6 and _workers("99") == 16 and _workers(" 4 ") == 4
+    e = "a | b" in _nts_strip("<table><tr><td>a</td><td>b</td></tr></table>") and "a | b" in _nts_strip("<TABLE><TR><TD>a</TD ><TD>b</Td></TR></TABLE>")
+    f = _front(dict(x=1, y=2, note="n"), "note", "zz") == dict(note="n", x=1, y=2) and list(_front(dict(x=1, note="n"), "note")) == ["note", "x"]
+    docs = (nts_pack.__doc__, __doc__) if sys.flags.optimize < 2 else ()  # -OO로 돌리면 docstring이 없다(2026-12-06 리뷰 V11)
+    h = ("병렬" in _TOOL_BY_NAME["law_articles"]["description"] and "순차" not in _TOOL_BY_NAME["law_articles"]["description"]
+         and all("요지·회신 앞부분" in x for x in (_TOOL_BY_NAME["nts_pack"]["description"],) + docs) and (not docs or "실 API 2건" in __doc__))
+    import io, contextlib
+    ends = []
+    for args in ((0,), (0, "이유"), (2,), (1, "이유")):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = _selftest_end(*args)
+        ends.append((code, buf.getvalue().strip().splitlines()[-1].split(":")[0]))
+    i = ends == [(0, "selftest OK"), (0, "selftest SKIP"), (1, "selftest FAIL"), (1, "selftest FAIL")]
+    return a and b and c and d and e and f and h and i
 
 
 def _unit_v033():
@@ -2609,8 +3164,15 @@ def _unit_v032():
             os.environ["LAW_OC"] = old
 
 
-def _unit_checks():
+def _unit_checks(return_failed=False):
     checks = [
+        ("0.3.4 참조 조문의 법령(시행령 속 '법'·시행규칙 속 '영'·「」·같은 법·이어진 인용·부칙 조)과 위임 문구 전체", _unit_v034_refs),
+        ("0.3.4 예규 검색 오류 응답은 0건이 아니라 오류, 안건번호가 같은 다른 예규를 합치지 않음", _unit_v034_nts),
+        ("0.3.4 판 목록(법령·조례) 페이지 사이 중복·누락은 한 번 새로 받고, 두 번 같으면 중복만 빼고 경고, 다르면 오류", _unit_v034_pages),
+        ("0.3.4 기준일 판 선택(시행일·공포일·MST 순 최신), 판 사이 경고 없음", _unit_v034_pub_order),
+        ("0.3.4 캐시가 깨지거나 못 써도 조회는 하고 경고, 쓰기 실패로 다시 요청하지 않음, 깨진 글자 경고·미저장", _unit_v034_cache),
+        ("0.3.4 MCP 인자 검사(문자열 하나→배열, \"false\" 거부, efYd \"\"=생략, 필수 인자, 대소문자만 틀린 인자는 받고 모르는 인자는 빼고 경고, page≤0)", _unit_v034_args),
+        ("0.3.4 결과 앞쪽 요약 칸·instructions·버전·동시 요청 수·한국 날짜·표 칸 구분·도구 설명·selftest 마지막 줄", _unit_v034_misc),
         ("0.3.3 Korean Law MCP 주소(?oc=)·헤더·다른 이름 항목에서 인증키 찾기", _unit_v033),
         ("0.3.2 보완(AGENTS.override.md·설정 공백 값·JSON 아닌 행·캐시 검사)", _unit_v032),
         ("_jo 정상 경계", lambda: _jo("제1조") == "000100" and _jo("제100조의2") == "010002" and _jo("103의30") == "010330" and _jo("010330") == "010330"),
@@ -2644,16 +3206,16 @@ def _unit_checks():
         ("MCP 알림 무응답", lambda: handle_rpc(json.dumps(dict(jsonrpc="2.0", method="notifications/initialized"))) is None),
         ("MCP unknown tool → isError", lambda: handle_rpc(json.dumps(dict(jsonrpc="2.0", id=2, method="tools/call", params=dict(name="nope", arguments={}))))["result"]["isError"] is True),
     ]
-    ok = True
+    failed = 0
     for label, fn in checks:
         try:
             r = bool(fn())
         except Exception as e:
             r = False
             label += f" ({e})"
-        ok &= r
+        failed += not r
         print(("PASS " if r else "FAIL ") + label)
-    return ok
+    return failed if return_failed else failed == 0
 
 
 def _raises(fn, *a):
@@ -2664,22 +3226,33 @@ def _raises(fn, *a):
         return True
 
 
+def _quick_checks():
+    """설치 확인용 실호출 2건(법령 1, 예규 검색 1)과 캐시 키 검사. 현행 문언이나 국세청 사이트에 묶이지 않은 것만(2026-12-06 리뷰 R3)."""
+    return [
+        ("법령 조문: 부가가치세법 제60조, 기준일 생략 = 오늘까지 시행된 판의 시행일 본문", lambda: (lambda r: r["requestedDate"] == _today() and r["efYd"] <= r["requestedDate"] and r["source_metadata_matched"] and "target=eflaw" in r["source"])(law_article("부가가치세법", "제60조"))),
+        ("국세청 예규 제목 검색: 가지급금 1건 이상", lambda: nts_search("가지급금", scope="title", display=5)["totals"]["title"] > 0),
+        ("캐시 전체에 인증키 없음(가리개 재적용·아는 키 글자·가리지 않은 OC= 꼴 세 가지로 봄)", _cache_key_free),
+    ]
+
+
 def _live_checks():
     checks = [
+        ("시행일 본문에 늦게 공포된 개정이 합쳐져 옴: 부가가치세법 제60조③ 2026-01-02 판에 '공급가액의 4퍼센트'(2025-12-23 공포 개정, 0.3.4에서 판 사이 경고를 뺀 근거)",
+         lambda: (lambda x: "공급가액의 4퍼센트" in x[x.find("③"):x.find("④")])(law_article("부가가치세법", "제60조", "20260102")["articles"][0]["text"])),
         ("법인세법 제73조에 비영업대금 25%", lambda: "100분의 25" in law_article("법인세법", "제73조")["articles"][0]["text"]),
         ("지방세법 제103조의30 미러링 10%", lambda: "100분의 10" in law_article("지방세법", "제103조의30")["articles"][0]["text"]),
-        ("시행규칙 §43 2026.1.2 개정 부칙 = 직제 명칭 정비 (require+keywords)", lambda: any("재정경제부" in r["text"] for r in law_addenda("법인세법 시행규칙", keywords=["직제", "적용례"], require=["제43조"], last=8)["addenda"])),
+        ("시행규칙 제43조 2026.1.2 개정 부칙 = 직제 명칭 정비 (require+keywords)", lambda: any("재정경제부" in r["text"] for r in law_addenda("법인세법 시행규칙", keywords=["직제", "적용례"], require=["제43조"], last=8)["addenda"])),
         ("부가가치세법 본문 grep: 등록 전 매입세액", lambda: any(a["jo"] == "제39조" for a in law_grep("부가가치세법", ["등록", "공제하지"], mode="all")["articles"])),
-        ("시행규칙 §43 2025-12-31 시행판은 '기획재정부령'(과거 판 선택)", lambda: "기획재정부령" in law_article("법인세법 시행규칙", "제43조", "20251231")["articles"][0]["text"]),
+        ("시행규칙 제43조 2025-12-31 시행판은 '기획재정부령'(과거 판 선택)", lambda: "기획재정부령" in law_article("법인세법 시행규칙", "제43조", "20251231")["articles"][0]["text"]),
         ("law_grep efYd도 과거 판을 훑음", lambda: law_grep("법인세법 시행규칙", ["기획재정부령으로 정하는 당좌대출이자율"], efYd="20251231")["matched"] >= 1),
         ("연혁 페이지네이션: 법인세법 50건 초과", lambda: law_versions("법인세법")["count"] > 50),
-        ("법인세법 시행령 §89 참조 추적에 제88조", lambda: any(r["jo"] == "제88조" for r in law_refs("법인세법 시행령", "제89조")["refs"])),
+        ("법인세법 시행령 제89조 참조 추적에 제88조", lambda: any(r["jo"] == "제88조" for r in law_refs("법인세법 시행령", "제89조")["refs"])),
         ("JO 조회 시 장·절 단위 제외(법인세법 제71조 제목)", lambda: law_article("법인세법", "제71조")["articles"][0]["title"] == "징수 및 환급"),
         ("국세청 예규 본문 검색이 제목 검색보다 넓음(가지급금)", lambda: (lambda r: r["totals"]["body"] > r["totals"]["title"] > 0 and any("body" in i["matched"] and "title" not in i["matched"] for i in r["items"]) and all(i["ntstDcmId"] for i in r["items"]))(nts_search("가지급금", display=50))),
         ("예규 본문 검색 여러 단어 = AND(외국자회사 익금불산입 ≤ 외국자회사 단독)", lambda: (lambda r: isinstance(r["totals"]["body"], int) and 0 < r["totals"]["body"] <= r["totals"]["body_per_term"]["외국자회사"])(nts_search("외국자회사 익금불산입", scope="body"))),
         ("흔한 단어는 AND에서 빠지고 note에 남음(가지급금 642건)", lambda: "AND에서 뺌" in nts_search("가지급금 인정이자", scope="body")["note"]),
         ("예규 요약표에 사실관계가 뽑힘(서면-2024-법규국조-3783)", lambda: "A법인은 해외소재 지주회사" in (lambda p: (nts_pack(["200000000000013380"], p), open(p, encoding="utf-8").read())[1])(str(_selftest_dir() / "selftest_triage.md"))),
-        ("조문 기준일 생략: 오늘까지 시행된 판의 시행일 본문", lambda: (lambda r: r["requestedDate"] == time.strftime("%Y%m%d") and r["efYd"] <= r["requestedDate"] and r["source_metadata_matched"] and "target=eflaw" in r["source"])(law_article("부가가치세법", "제60조"))),
+        ("조문 기준일 생략: 오늘까지 시행된 판의 시행일 본문", lambda: (lambda r: r["requestedDate"] == _today() and r["efYd"] <= r["requestedDate"] and r["source_metadata_matched"] and "target=eflaw" in r["source"])(law_article("부가가치세법", "제60조"))),
         ("조례 기준일 판: 서울특별시 시세 감면 조례 2020-06-01 → 2019-09-26 시행판(일련번호 1409875)", lambda: (lambda r: r["mst"] == "1409875" and r["efYd"] == "20190926" and "시각장애인" in r["articles"][0]["text"])(ordin_article("서울특별시 시세 감면 조례", "제3조", "20200601"))),
         ("조례 판 목록: 옛 이름 판까지 한 ID로 묶음(서울 시세 감면 조례 50판 초과)", lambda: (lambda r: r["count"] > 50 and len(r["ids"]) == 1 and any(_ordin_norm(n) != _ordin_norm("서울특별시 시세 감면 조례") for n in r["ids"][0]["names"]))(ordin_versions("서울특별시 시세 감면 조례"))),
         ("폐지 조례: 폐지일엔 실패, 전날은 폐지 전 판(광주광역시 시세 감면 조례)", lambda: _raises(ordin_article, "광주광역시 시세 감면 조례", "제1조", "20260701") and ordin_article("광주광역시 시세 감면 조례", "제1조", "20260630")["efYd"] < "20260701"),
@@ -2701,42 +3274,68 @@ def _live_checks():
         ("조문번호 필드가 어긋난 판: 강남구 구세 감면 조례 2008-04-01 제5조 → 본문 머리 '제5조'", lambda: (lambda r: r["mst"] == "1044581" and r["articles"][0]["text"].startswith("제5조(노인복지시설"))(ordin_article("서울특별시 강남구 구세 감면 조례", "제5조", "20080401", "2142464"))),
         ("캐시 전체에 인증키 없음(가리개 재적용·아는 키 글자·가리지 않은 OC= 꼴 세 가지로 봄)", _cache_key_free),
     ]
-    ok = True
+    return _run_checks(checks)
+
+
+def _run_checks(checks):
+    """실 API 검사를 돌리고 실패 건수를 돌려준다."""
+    failed = 0
     for label, fn in checks:
         try:
             r = bool(fn())
-            ok &= r
             print(("PASS " if r else "FAIL ") + label)
         except Exception as e:
-            ok = False
+            r = False
             print(f"ERR  {label}: {type(e).__name__}: {str(e)[:160]}")
-    return ok
+        failed += not r
+    return failed
 
 
-def selftest():
+def _selftest_end(failed, skip=None):
+    """마지막 줄: selftest OK / selftest SKIP: 이유 / selftest FAIL: n건. 종료 코드 OK·SKIP 0, FAIL 1."""
+    if failed:
+        print(f"selftest FAIL: {failed}건 실패(위 FAIL·ERR 줄)")
+        return 1
+    if skip:
+        print(f"selftest SKIP: {skip}. 오프라인 단위검사는 모두 통과, 실 API 검사는 안 함")
+        return 0
+    print("selftest OK")
+    return 0
+
+
+def selftest(full=False):
     print("[1/3] 오프라인 단위검사")
-    ok = _unit_checks()
+    failed = _unit_checks(return_failed=True)
     print("[2/3] 네트워크 preflight")
     try:
         _oc()
     except ConfigError as e:
-        print("SKIP 실 API 검사 — " + str(e))
-        return 0 if ok else 1
+        return _selftest_end(failed, "인증키를 찾지 못함. " + str(e))
     try:
         urllib.request.urlopen("https://www.law.go.kr/DRF/", timeout=15)
         print("PASS law.go.kr 연결")
     except Exception as e:
-        print(f"SKIP 실 API 검사 — 네트워크 불가({type(e).__name__}). 단위검사 결과만 유효")
-        return 0 if ok else 1
-    print("[3/3] 실 API 검사(기준선 사건 기반)")
-    ok &= _live_checks()
-    print("selftest", "OK" if ok else "FAILED")
-    return 0 if ok else 1
+        return _selftest_end(failed, f"law.go.kr에 연결하지 못함({type(e).__name__}). 네트워크·프록시를 확인")
+    if full:
+        print("[3/3] 실 API 회귀 검사 전체(기준선 사건 기반, 법 개정·사이트 점검으로 실패할 수 있음)")
+        failed += _live_checks()  # 실패 건수를 그대로 센다(2026-12-06 리뷰 V10)
+    else:
+        print("[3/3] 실 API 검사(법령 1건·예규 검색 1건·캐시 키 검사, 전체는 --selftest-full)")
+        failed += _run_checks(_quick_checks())
+    return _selftest_end(failed)
 
 
-def main():
+def main(argv=None):
+    # 모든 모드에서 출력은 UTF-8(Windows cp949 콘솔·파이프에서 한글·기호로 죽지 않게, 2026-12-06 리뷰 F6)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    if sys.version_info < MIN_PY:  # 멈추지 않는다. 0.3.3까지 3.10 미만에서 돌던 MCP 서버가 업데이트로 뜨지 않게 되면 안 된다(2026-12-06 리뷰 V3)
+        print(f"[lawkit 경고] lawkit은 Python {MIN_PY[0]}.{MIN_PY[1]} 이상을 기준으로 합니다(지금 {sys.version.split()[0]}). 오류가 나면 새 Python으로 다시 실행하세요.", file=sys.stderr)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mcp", action="store_true"); ap.add_argument("--selftest", action="store_true"); ap.add_argument("--refresh", action="store_true")
+    ap.add_argument("--selftest-full", action="store_true", help="실 API 회귀 검사 전체(법 개정·사이트 점검으로 실패할 수 있음)")
+    ap.add_argument("--version", action="version", version=f"lawkit {__version__}")
     ap.add_argument("--check-key", action="store_true", help="인증키를 찾을 수 있는지만 확인(값은 출력하지 않음)")
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("article"); p.add_argument("name"); p.add_argument("jo"); p.add_argument("--efyd")
@@ -2750,19 +3349,16 @@ def main():
     p = sub.add_parser("nts"); p.add_argument("query"); p.add_argument("--scope", default="both", choices=["both", "title", "body"]); p.add_argument("--display", type=int, default=20); p.add_argument("--page", type=int, default=1); p.add_argument("--sort", default="ddes", choices=["ddes", "dasc"])
     p = sub.add_parser("ordin"); p.add_argument("name"); p.add_argument("jo", nargs="?"); p.add_argument("--efyd"); p.add_argument("--ordin-id")
     p = sub.add_parser("ordin-versions"); p.add_argument("name")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     if a.mcp:
         return serve_mcp()
     if a.check_key:
-        if hasattr(sys.stdout, "reconfigure"):
-            sys.stdout.reconfigure(encoding="utf-8")
         _, where = _oc_source()
         print(f"FOUND 인증키 있음: {where}" if where else "MISSING 인증키 없음: LAW_OC 환경변수, ~/.claude.json·데스크톱 앱 설정의 Korean Law MCP·lawkit 항목(env의 LAW_OC, apikey 등 헤더, 주소의 ?oc=) 모두 없음. Korean Law MCP를 플러그인·claude.ai 커넥터로 쓰거나 키 없이 썼다면 lawkit README의 MISSING 안내대로 lawkit 등록에 키를 한 번 넣으세요(채팅창에 붙여 넣지 말 것)")
         return 0 if where else 1
-    if a.selftest:
-        return selftest()
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+    if a.selftest or a.selftest_full:
+        return selftest(full=a.selftest_full)
+    _take_warnings()
     try:
         if a.cmd == "article": r = law_article(a.name, a.jo, a.efyd, a.refresh)
         elif a.cmd == "addenda": r = law_addenda(a.name, a.grep, a.require, a.last, a.limit, a.max_chars, refresh=a.refresh, mst=a.mst, efYd=a.efyd)
@@ -2776,7 +3372,10 @@ def main():
         else:
             ap.print_help(); return 2
     except (ConfigError, LookupError, ValueError, RuntimeError) as e:
-        print(f"[lawkit 오류] {type(e).__name__}: {e}", file=sys.stderr); return 1
+        print(f"[lawkit 오류] {type(e).__name__}: {e}" + _warn_tail(_take_warnings()), file=sys.stderr); return 1
+    w = _take_warnings()
+    if w and isinstance(r, dict):
+        r = dict(lawkit_warnings=w, **r)
     print(json.dumps(r, ensure_ascii=False, indent=1)); return 0
 
 
