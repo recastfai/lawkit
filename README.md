@@ -45,14 +45,14 @@ Korean Law MCP도 4.15.10(2026-10-24 배포)부터 국세청 예규 본문을 �
 
 준비물
 - 법제처 인증키(`LAW_OC`). Korean Law MCP를 키와 함께 등록했다면 lawkit이 그 키를 찾아 쓰므로, 설치할 때 키를 다시 넣지 않습니다.
-  - 키를 찾는 곳: 환경변수 `LAW_OC`, Windows 사용자·시스템 환경변수(0.3.5부터. 데스크톱 앱 Chat 탭의 MCP 서버는 환경변수를 일부만 물려받고, 앱을 켠 뒤 넣은 환경변수는 앱을 다시 켜기 전까지 전달되지 않아서 lawkit이 Windows가 보관한 값을 직접 읽습니다), `claude mcp add`로 등록한 항목(기본·사용자 범위), 데스크톱 앱 설정 파일. 항목 안에서는 `env`의 `LAW_OC`, 주소의 `?oc=`, 공개 서버에 보내는 `apikey` 등 헤더를 봅니다.
+  - 키를 찾는 곳: 환경변수 `LAW_OC`, Windows 사용자·시스템 환경변수(0.3.5부터. 앱이 띄운 MCP 서버에 환경변수가 전달되지 않는 경우에도 찾도록 Windows가 보관한 값을 직접 읽습니다), `claude mcp add`로 등록한 항목(기본·사용자 범위), 데스크톱 앱 설정 파일. 항목 안에서는 `env`의 `LAW_OC`, 주소의 `?oc=`, 공개 서버에 보내는 `apikey` 등 헤더를 봅니다.
   - 설치 끝에 키를 한 번 넣는 경우: Korean Law MCP를 플러그인이나 claude.ai 커넥터로 연결함, 프로젝트 `.mcp.json`에만 키를 적음, 직접 운영하는 서버에 헤더로만 키를 넘김, Codex 등 다른 앱에만 등록함, 키 없이(공용 한도) 씀. Windows는 키를 Windows 사용자 환경변수 `LAW_OC`에 두면 이 경우에도 넣지 않아도 됩니다(아래 Windows 권장 설정). 키가 없으면 [open.law.go.kr](https://open.law.go.kr)에서 먼저 발급받으세요. lawkit은 법제처를 직접 부르므로 본인 키로만 동작합니다.
   - Windows 권장 설정(0.3.5부터): 키를 Windows 사용자 환경변수 `LAW_OC` 한 곳에만 두면 Code 탭·Chat 탭·명령줄이 모두 같은 키를 씁니다. 등록 설정 파일에는 키를 적지 않습니다.
     1. Win+R → `rundll32 sysdm.cpl,EditEnvironmentVariables` → 위쪽 「사용자 변수」에서 새로 만들기 → 이름 `LAW_OC`, 값에 키. `setx LAW_OC 키`처럼 명령에 키를 쓰면 셸 기록에 남으므로 쓰지 않습니다.
     2. lawkit 항목의 `env`에 `"LAW_OC": "${LAW_OC}"`를 넣었다면 그 줄만 지웁니다(넣을 필요가 없고, 풀리지 않으면 글자 그대로 넘어갑니다). Korean Law MCP 항목은 건드리지 않습니다.
     3. 앱을 작업 표시줄 트레이 아이콘까지 완전히 종료했다가 다시 켭니다.
-    4. Chat 탭에서도 쓰려면 앱의 설정 → 개발자 → 「구성 편집(Edit config)」으로 연 `claude_desktop_config.json`의 `mcpServers`에 lawkit 항목이 있어야 합니다. 예: `"lawkit": {"command": "python", "args": ["C:/Users/<계정>/lawkit/lawkit.py", "--mcp"], "env": {"PYTHONUTF8": "1"}}`(키는 적지 않습니다. Microsoft Store판은 이 파일이 `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Roaming\Claude\`에 있을 수 있습니다. lawkit은 두 위치를 다 봅니다).
-    5. 확인: `python lawkit.py --check-key`가 `FOUND`이고, 앱에서 lawkit 도구가 조문을 돌려주면 끝입니다. 키를 못 찾으면 오류문 끝 `[찾아본 곳]`에 곳마다 「없음」「빈 값」「바뀌지 않은 자리표시」가 값 없이 나옵니다.
+    4. lawkit은 Claude Code와 데스크톱 앱 Code 탭용입니다. Chat 탭(`claude_desktop_config.json`) 등록은 지원 범위 밖입니다.
+    5. 확인: `python lawkit.py --check-key`가 `FOUND`이고, Code 탭에서 lawkit 도구가 조문을 돌려주면 끝입니다. 키를 못 찾으면 오류문 끝 `[찾아본 곳]`에 곳마다 「없음」「빈 값」「바뀌지 않은 자리표시」가 값 없이 나옵니다.
   - 키를 채팅창에 붙여 넣지 마세요(대화 기록에 남습니다).
 - Python 3.10 이상 (Windows는 설치할 때 "Add python.exe to PATH" 체크. 없으면 설치 중에 Claude가 안내합니다)
 
