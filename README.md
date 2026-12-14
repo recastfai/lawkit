@@ -45,8 +45,14 @@ Korean Law MCP도 4.15.10(2026-10-24 배포)부터 국세청 예규 본문을 �
 
 준비물
 - 법제처 인증키(`LAW_OC`). Korean Law MCP를 키와 함께 등록했다면 lawkit이 그 키를 찾아 쓰므로, 설치할 때 키를 다시 넣지 않습니다.
-  - 키를 찾는 곳: 환경변수 `LAW_OC`, `claude mcp add`로 등록한 항목(기본·사용자 범위), 데스크톱 앱 설정 파일. 항목 안에서는 `env`의 `LAW_OC`, 주소의 `?oc=`, 공개 서버에 보내는 `apikey` 등 헤더를 봅니다.
-  - 설치 끝에 키를 한 번 넣는 경우: Korean Law MCP를 플러그인이나 claude.ai 커넥터로 연결함, 프로젝트 `.mcp.json`에만 키를 적음, 직접 운영하는 서버에 헤더로만 키를 넘김, Microsoft Store판 데스크톱 앱이나 Codex 등 다른 앱에만 등록함, 키 없이(공용 한도) 씀. 키가 없으면 [open.law.go.kr](https://open.law.go.kr)에서 먼저 발급받으세요. lawkit은 법제처를 직접 부르므로 본인 키로만 동작합니다.
+  - 키를 찾는 곳: 환경변수 `LAW_OC`, Windows 사용자·시스템 환경변수(0.3.5부터. 데스크톱 앱 Chat 탭의 MCP 서버는 환경변수를 일부만 물려받고, 앱을 켠 뒤 넣은 환경변수는 앱을 다시 켜기 전까지 전달되지 않아서 lawkit이 Windows가 보관한 값을 직접 읽습니다), `claude mcp add`로 등록한 항목(기본·사용자 범위), 데스크톱 앱 설정 파일. 항목 안에서는 `env`의 `LAW_OC`, 주소의 `?oc=`, 공개 서버에 보내는 `apikey` 등 헤더를 봅니다.
+  - 설치 끝에 키를 한 번 넣는 경우: Korean Law MCP를 플러그인이나 claude.ai 커넥터로 연결함, 프로젝트 `.mcp.json`에만 키를 적음, 직접 운영하는 서버에 헤더로만 키를 넘김, Codex 등 다른 앱에만 등록함, 키 없이(공용 한도) 씀. Windows는 키를 Windows 사용자 환경변수 `LAW_OC`에 두면 이 경우에도 넣지 않아도 됩니다(아래 Windows 권장 설정). 키가 없으면 [open.law.go.kr](https://open.law.go.kr)에서 먼저 발급받으세요. lawkit은 법제처를 직접 부르므로 본인 키로만 동작합니다.
+  - Windows 권장 설정(0.3.5부터): 키를 Windows 사용자 환경변수 `LAW_OC` 한 곳에만 두면 Code 탭·Chat 탭·명령줄이 모두 같은 키를 씁니다. 등록 설정 파일에는 키를 적지 않습니다.
+    1. Win+R → `rundll32 sysdm.cpl,EditEnvironmentVariables` → 위쪽 「사용자 변수」에서 새로 만들기 → 이름 `LAW_OC`, 값에 키. `setx LAW_OC 키`처럼 명령에 키를 쓰면 셸 기록에 남으므로 쓰지 않습니다.
+    2. lawkit 항목의 `env`에 `"LAW_OC": "${LAW_OC}"`를 넣었다면 그 줄만 지웁니다(넣을 필요가 없고, 풀리지 않으면 글자 그대로 넘어갑니다). Korean Law MCP 항목은 건드리지 않습니다.
+    3. 앱을 작업 표시줄 트레이 아이콘까지 완전히 종료했다가 다시 켭니다.
+    4. Chat 탭에서도 쓰려면 앱의 설정 → 개발자 → 「구성 편집(Edit config)」으로 연 `claude_desktop_config.json`의 `mcpServers`에 lawkit 항목이 있어야 합니다. 예: `"lawkit": {"command": "python", "args": ["C:/Users/<계정>/lawkit/lawkit.py", "--mcp"], "env": {"PYTHONUTF8": "1"}}`(키는 적지 않습니다. Microsoft Store판은 이 파일이 `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Roaming\Claude\`에 있을 수 있습니다. lawkit은 두 위치를 다 봅니다).
+    5. 확인: `python lawkit.py --check-key`가 `FOUND`이고, 앱에서 lawkit 도구가 조문을 돌려주면 끝입니다. 키를 못 찾으면 오류문 끝 `[찾아본 곳]`에 곳마다 「없음」「빈 값」「바뀌지 않은 자리표시」가 값 없이 나옵니다.
   - 키를 채팅창에 붙여 넣지 마세요(대화 기록에 남습니다).
 - Python 3.10 이상 (Windows는 설치할 때 "Add python.exe to PATH" 체크. 없으면 설치 중에 Claude가 안내합니다)
 
@@ -58,7 +64,7 @@ https://github.com/recastfai/lawkit 설치해줘
 
 등록이 끝나면 앱(또는 Claude Code)을 완전히 종료했다가 다시 켜세요.
 
-이미 설치했다면 아래 한 줄로 업데이트하세요. 0.3.0 전 버전은 지금 법제처에서 법령 연혁을 1판만 받아 과거 시행일 조회가 실패하고, 법제처 응답 속 링크에 든 인증키를 캐시에 남깁니다. 0.3.1과 0.3.2는 보안 점검에서 나온 문제를 고쳤습니다(예규 묶음 파일을 아무 경로에나 쓸 수 있던 것, 설치 절차가 인증키를 대화 기록에 남기던 것, Codex 지시 파일 이름을 막지 않던 것 등). 0.3.3은 Korean Law MCP를 주소(`?oc=`)나 공개 서버용 `apikey` 등 헤더로 등록했거나 `korean-law`가 아닌 이름으로 등록한 경우에도 인증키를 찾습니다. 0.3.2까지 찾던 키가 있으면 그 키를 먼저 씁니다. 0.3.4는 기준일을 비우면 한국 날짜로 오늘을 잡고(UTC로 도는 컴퓨터에서 오전 9시 전에 전날 판을 고르던 것), 예규 검색 오류를 「0건」으로 보이던 것, 안건번호가 같은 다른 예규를 한 건으로 합치던 것, Windows 콘솔의 한글 출력 오류를 고쳤습니다. 검색 결과 페이지 사이에 행이 겹치거나 빠지면 한 번 다시 받고, 다시 받아도 같으면 중복을 빼고 경고와 함께 진행합니다. 도구 인자를 검사해 문자열 `"false"`처럼 형식이 틀린 값은 오류로 알립니다. 이름의 대소문자만 틀린 인자(`efyd`)는 맞는 이름으로 받고, 도구에 없는 인자는 빼고 경고(`lawkit_warnings`)로 알립니다. `law_refs`는 어느 법령의 조인지 정하지 못한 참조를 조회한 법령의 조로 붙이지 않고 `unresolved`로 표시합니다. `--selftest`는 실 API를 2건만 부르고(전체는 `--selftest-full`) 마지막 줄을 `selftest OK`·`SKIP`·`FAIL`로 냅니다.
+이미 설치했다면 아래 한 줄로 업데이트하세요. 0.3.0 전 버전은 지금 법제처에서 법령 연혁을 1판만 받아 과거 시행일 조회가 실패하고, 법제처 응답 속 링크에 든 인증키를 캐시에 남깁니다. 0.3.1과 0.3.2는 보안 점검에서 나온 문제를 고쳤습니다(예규 묶음 파일을 아무 경로에나 쓸 수 있던 것, 설치 절차가 인증키를 대화 기록에 남기던 것, Codex 지시 파일 이름을 막지 않던 것 등). 0.3.3은 Korean Law MCP를 주소(`?oc=`)나 공개 서버용 `apikey` 등 헤더로 등록했거나 `korean-law`가 아닌 이름으로 등록한 경우에도 인증키를 찾습니다. 0.3.2까지 찾던 키가 있으면 그 키를 먼저 씁니다. 0.3.4는 기준일을 비우면 한국 날짜로 오늘을 잡고(UTC로 도는 컴퓨터에서 오전 9시 전에 전날 판을 고르던 것), 예규 검색 오류를 「0건」으로 보이던 것, 안건번호가 같은 다른 예규를 한 건으로 합치던 것, Windows 콘솔의 한글 출력 오류를 고쳤습니다. 검색 결과 페이지 사이에 행이 겹치거나 빠지면 한 번 다시 받고, 다시 받아도 같으면 중복을 빼고 경고와 함께 진행합니다. 도구 인자를 검사해 문자열 `"false"`처럼 형식이 틀린 값은 오류로 알립니다. 이름의 대소문자만 틀린 인자(`efyd`)는 맞는 이름으로 받고, 도구에 없는 인자는 빼고 경고(`lawkit_warnings`)로 알립니다. `law_refs`는 어느 법령의 조인지 정하지 못한 참조를 조회한 법령의 조로 붙이지 않고 `unresolved`로 표시합니다. `--selftest`는 실 API를 2건만 부르고(전체는 `--selftest-full`) 마지막 줄을 `selftest OK`·`SKIP`·`FAIL`로 냅니다. 0.3.5는 Windows에서 사용자·시스템 환경변수에 둔 `LAW_OC`를 직접 읽어, 데스크톱 앱 MCP에서 키를 못 찾던 문제를 고쳤습니다(이 값이 설정 파일 키보다 먼저 쓰입니다). 키를 못 찾으면 어디를 봤는지 값 없이 보여 줍니다.
 
 ```
 https://github.com/recastfai/lawkit 업데이트해줘
@@ -127,7 +133,7 @@ python lawkit.py --version
 - 자치법규ID가 바뀌면 별개 조례로 보고 잇지 않습니다(지자체 통합 등). 전부개정 때 법제처가 ID를 새로 매긴 경우도 있습니다. 예를 들어 `광주광역시 시세 감면 조례`는 2026-07-01 폐지됐고, 같은 날 제정된 `전남광주통합특별시 시세 감면 조례`는 그 이름으로 따로 조회합니다. 또 2007-01-01 전부개정 때 ID가 바뀌어, 그 전 판은 `광주광역시세감면조례`로 조회합니다. 기준일이 첫 판보다 앞서면 같이 검색된 옛 이름 조례를 오류문에 알려 줍니다.
 - 같은 이름의 옛 조례가 폐지 기록 없이 남아 있으면 후보가 둘이라 실패합니다. 오류문에 나온 ID 중 하나를 `ordinId`(CLI `--ordin-id`)로 지정하세요(예: `제주특별자치도세 감면 조례`, `경기도 도세 감면 조례`, `서울특별시 강남구 구세 감면 조례`, `인천광역시 중구 구세 감면 조례`, `경기도 도세 조례`, `고성군 군세 감면 조례`).
 - 인증키는 요청 URL에만 넣습니다. 법제처 응답 속 링크에 든 인증키는 캐시에 저장하기 전과 캐시에서 꺼낼 때 모두 가리므로 응답·오류문에 나오지 않습니다. 0.3.0 전 버전이 캐시에 남긴 인증키는 실행할 때 가리고, 하루에 한 번은 캐시 전체를 다시 봅니다. macOS·Linux에서는 캐시 폴더(`LAWKIT_CACHE`로 정한 폴더 포함)와 파일을 본인만 읽을 수 있게 바꾸므로, 여러 사람이 같이 쓰는 폴더를 `LAWKIT_CACHE`로 정하지 마세요.
-- 인증키는 환경변수 `LAW_OC`가 있으면 그것을 씁니다. 없으면 `~/.claude.json`과 Claude 데스크톱 앱 설정(`claude_desktop_config.json`)을 두 번 봅니다. 먼저 두 파일의 korean-law·lawkit 항목에서 `env`의 `LAW_OC`를 찾습니다(0.3.2까지와 같음). 없으면 사용자 범위, 기본(local) 범위 순서로 korean-law, lawkit, 그 밖에 Korean Law MCP 패키지(`korean-law-mcp`)나 원격 주소(`mcp.gomdori.app/law`, 옛 `korean-law-mcp.fly.dev`)를 가리키는 항목에서 `env`의 `LAW_OC`, 헤더(`apikey`·`law_oc`·`law-oc`·`x-api-key`·`x-law-oc`, mcp-remote의 `--header` 포함), 주소의 `?oc=`를 봅니다. 헤더는 항목 주소가 공개 서버일 때만 봅니다. 직접 운영하는 서버의 헤더에는 서버 접근 토큰이나 게이트웨이 키가 들어갈 수 있어서입니다(`Authorization` 헤더는 어느 경우에도 읽지 않습니다). 안내문 예시 값(`test` 등), 공백이나 꺾쇠가 든 값, `${…}` 자리표시는 키로 보지 않습니다. 플러그인·claude.ai 커넥터, Microsoft Store판 데스크톱 앱, Codex 등 다른 앱의 설정은 읽지 않습니다. 찾았는지는 `python lawkit.py --check-key`로 확인합니다(키 값은 출력하지 않습니다. 찾으면 `FOUND`와 찾은 곳, 종료 코드 0, 못 찾으면 `MISSING`과 종료 코드 1).
+- 인증키는 환경변수 `LAW_OC`가 있으면 그것을 씁니다. Windows에서는 다음으로 Windows가 보관한 사용자 환경변수, 시스템 환경변수 `LAW_OC`를 직접 읽습니다(0.3.5). 그래서 키를 Windows 사용자 환경변수에만 두고 등록 설정에는 적지 않아도 됩니다. 이 값은 설정 파일의 키보다 먼저 쓰입니다. 데스크톱 앱 설정은 Microsoft Store판 위치(`%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude\`)도 봅니다. 없으면 `~/.claude.json`과 Claude 데스크톱 앱 설정(`claude_desktop_config.json`)을 두 번 봅니다. 먼저 두 파일의 korean-law·lawkit 항목에서 `env`의 `LAW_OC`를 찾습니다(0.3.2까지와 같음). 없으면 사용자 범위, 기본(local) 범위 순서로 korean-law, lawkit, 그 밖에 Korean Law MCP 패키지(`korean-law-mcp`)나 원격 주소(`mcp.gomdori.app/law`, 옛 `korean-law-mcp.fly.dev`)를 가리키는 항목에서 `env`의 `LAW_OC`, 헤더(`apikey`·`law_oc`·`law-oc`·`x-api-key`·`x-law-oc`, mcp-remote의 `--header` 포함), 주소의 `?oc=`를 봅니다. 헤더는 항목 주소가 공개 서버일 때만 봅니다. 직접 운영하는 서버의 헤더에는 서버 접근 토큰이나 게이트웨이 키가 들어갈 수 있어서입니다(`Authorization` 헤더는 어느 경우에도 읽지 않습니다). 안내문 예시 값(`test` 등), 공백이나 꺾쇠가 든 값, `${…}` 자리표시는 키로 보지 않습니다. 플러그인·claude.ai 커넥터, Codex 등 다른 앱의 설정은 읽지 않습니다. 찾았는지는 `python lawkit.py --check-key`로 확인합니다(키 값은 출력하지 않습니다. 찾으면 `FOUND`와 찾은 곳, 종료 코드 0, 못 찾으면 `MISSING`과 종료 코드 1).
 - `nts_pack`은 이미 있는 폴더 안의 `.md` 파일에만 씁니다. 숨김 폴더(`.claude`·`.ssh` 등), 네트워크·장치 경로, 짧은 이름(`CLAUDE~1` 꼴), 에이전트가 자동으로 읽는 지시 파일 이름(`CLAUDE.md`·`AGENTS.md`·`AGENTS.override.md`·`GEMINI.md`)에는 쓰지 않고(링크 폴더는 실제 위치로 다시 봅니다), `nts_pack`이 만들지 않은 파일은 덮어쓰지 않습니다.
 - 조회 결과는 원문 확인을 돕는 자료입니다. 세무 판단과 신고 책임은 사용자에게 있습니다.
 
@@ -146,7 +152,7 @@ python lawkit.py --version
 - lawkit은 실행할 때 Korean Law MCP 등록(`env`의 `LAW_OC`, 헤더, 주소의 `?oc=`)의 인증키를 직접 읽는다. 그래서 설치할 때 키 값을 읽거나, 화면에 띄우거나, 명령에 넣지 않는다. 키를 다루면 대화 기록과 셸 기록에 남는다
 - 설정 파일 내용과 `claude mcp get`·`claude mcp list` 출력도 화면에 띄우지 않는다(키가 함께 찍힌다)
 - 확인은 `python <lawkit 폴더>/lawkit.py --check-key`로만 한다(macOS·Linux는 `python3`). 첫 단어가 `FOUND`(종료 코드 0)이면 Step 3으로 간다. 출력 글자가 깨져도 종료 코드로 판단하고 설정 파일을 열어 보지 않는다
-- `MISSING`(종료 코드 1)이면 Step 3을 키 없이 마친 뒤, 사용자가 키를 직접 넣게 안내한다. 키를 채팅창에 붙여 넣게 하지 않는다. 예: Korean Law MCP를 플러그인·claude.ai 커넥터로 쓰는 사용자, 프로젝트 `.mcp.json`에만 키를 적은 사용자, 직접 운영하는 서버에 헤더로만 키를 넘기는 사용자, Microsoft Store판 데스크톱 앱이나 다른 앱에만 등록한 사용자, 키 없이 쓰던 사용자. 키가 아직 없으면 https://open.law.go.kr 에서 발급받은 뒤 넣게 안내한다
+- `MISSING`(종료 코드 1)이면 Step 3을 키 없이 마친 뒤, 사용자가 키를 직접 넣게 안내한다. 키를 채팅창에 붙여 넣게 하지 않는다. 예: Korean Law MCP를 플러그인·claude.ai 커넥터로 쓰는 사용자, 프로젝트 `.mcp.json`에만 키를 적은 사용자, 직접 운영하는 서버에 헤더로만 키를 넘기는 사용자, 다른 앱에만 등록한 사용자, 키 없이 쓰던 사용자. 키가 아직 없으면 https://open.law.go.kr 에서 발급받은 뒤 넣게 안내한다
   - `claude` 명령이 있으면: 사용자가 별도 터미널에서 아래를 직접 실행한다(Claude Code 대화창의 `!`로 실행하지 않는다. 대화 기록에 남는다). Claude는 경로까지 채운 명령을 주고, 키는 사용자가 입력 칸에만 친다. 명령 줄에 키를 직접 쓰지 않는다(셸 기록에 남는다). 첫 줄 `read -rs LAW_OC`는 입력 칸 없이 기다리므로 키를 치고 Enter를 누른다(화면에 안 보이고 셸 기록에 남지 않는다)
   ```
   read -rs LAW_OC
@@ -154,6 +160,7 @@ python lawkit.py --version
   unset LAW_OC
   ```
   Windows PowerShell은 `$k = [Net.NetworkCredential]::new('', (Read-Host 'LAW_OC' -AsSecureString)).Password`로 받고(입력은 `*`로 보이고 기록에 남지 않는다) `claude mcp remove --scope user lawkit; claude mcp add --scope user lawkit -e "LAW_OC=$k" -e PYTHONUTF8=1 -- python <lawkit 폴더 절대경로>\lawkit.py --mcp` 뒤 `Remove-Variable k`. npm으로 설치한 claude면 PowerShell에서 `claude` 대신 `claude.cmd`로 부른다(`claude`로 부르면 `--`가 빠진다)
+  - Windows에서는 위 대신 「준비물」의 Windows 권장 설정(사용자 환경변수 `LAW_OC`)을 먼저 안내한다. 설정 파일에 키가 남지 않는다
   - 없으면: 사용자가 편집기로 설정 파일을 열어 lawkit 항목의 `env`에 `"LAW_OC": "<키>"`를 직접 넣는다
 
 **Step 3. MCP 등록 (키 없이)**

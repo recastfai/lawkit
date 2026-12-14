@@ -34,7 +34,7 @@ korean-law MCP와 함께 쓰는 보완 도구다. 세무 검토에서 자주 막
        python lawkit.py --selftest                   (오프라인 단위검사 → 네트워크 preflight → 실 API 2건)
        python lawkit.py --selftest-full              (위와 같고 실 API는 회귀 검사 전체)
        python lawkit.py --version
-인증키: 환경변수 LAW_OC. 없으면 ~/.claude.json, Claude 데스크톱 앱 설정(claude_desktop_config.json)의 korean-law·lawkit 항목(사용자·기본 범위)의 env를 읽고,
+인증키: 환경변수 LAW_OC. Windows에서는 다음으로 Windows가 보관한 사용자·시스템 환경변수 LAW_OC(0.3.5). 없으면 ~/.claude.json, Claude 데스크톱 앱 설정(claude_desktop_config.json)의 korean-law·lawkit 항목(사용자·기본 범위)의 env를 읽고,
 그래도 없으면 Korean Law MCP 항목(이름이 달라도 korean-law-mcp 패키지나 mcp.gomdori.app/law·korean-law-mcp.fly.dev 주소를 가리키면)의
 env, apikey 등 헤더(공개 서버 주소일 때만), 주소의 ?oc=를 읽는다.
 찾았는지는 python lawkit.py --check-key (키 값은 출력하지 않음, 종료 코드 0=있음 1=없음).
@@ -49,7 +49,7 @@ CACHE_DIR = pathlib.Path(os.environ.get("LAWKIT_CACHE", pathlib.Path.home() / ".
 TTL_SEARCH, TTL_LAW = 6 * 3600, 7 * 24 * 3600
 # 판 목록(lawSearch law/eflaw)은 하루 단위로 바뀐다. MST로 지정한 본문은 그 판 고유의 문언이라 바뀌지 않는다.
 TTL_VERSIONS, TTL_FIXED_BODY = TTL_SEARCH, 3650 * 24 * 3600
-__version__ = "0.3.4"
+__version__ = "0.3.5"
 MIN_PY = (3, 10)  # 지원 기준 최소 파이썬 판(README 설치 요건). 실행 시험은 3.11·3.12만. 그 아래는 경고만 낸다(3.10 전용 문법·표준 라이브러리 0건)
 
 
@@ -118,6 +118,19 @@ class ConfigError(Exception):
 _OC_MEMO = {}
 
 
+def _desktop_configs():
+    """데스크톱 앱 설정 파일 후보. Windows Microsoft Store판(MSIX)은 %APPDATA% 아래에 새로 만든 파일을 패키지 전용 위치
+    (%LOCALAPPDATA%\\Packages\\Claude_<id>\\LocalCache\\Roaming\\Claude)에 쓰고 그곳을 먼저 연다(Microsoft MSIX 문서 'Write under AppData'). 0.3.5부터 둘 다 본다."""
+    out = []
+    if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+        try:
+            out += sorted(pathlib.Path(os.environ["LOCALAPPDATA"], "Packages").glob("Claude_*/LocalCache/Roaming/Claude/claude_desktop_config.json"))
+        except OSError:
+            pass
+    p = _desktop_config()
+    return out + ([p] if p else [])
+
+
 def _desktop_config():
     """Claude 데스크톱 앱 설정 파일 경로."""
     if os.name == "nt":
@@ -141,7 +154,7 @@ def _oc_value(v, strict=True):
     strict(주소·헤더 값)면 공백·'<'·'>'·ASCII 밖 글자가 든 값('<본인키>', '발급받은 키')도 예시로 본다.
     LAW_OC 환경변수·env 값은 사용자가 그 이름으로 직접 넣은 값이라 strict를 끈다(형식이 공식 문서에 없어 진짜 키를 막지 않으려고)."""
     v = v.strip() if isinstance(v, str) else ""
-    if not v or v.startswith("$") or "${" in v or v.lower() in _OC_EXAMPLES:
+    if not v or v.startswith("$") or "${" in v or re.search(r"%[^%\s]+%", v) or v.lower() in _OC_EXAMPLES:  # %VAR%: 풀리지 않은 Windows식 자리표시(0.3.5)
         return ""
     if strict and (not v.isascii() or any(c.isspace() or c in "<>" for c in v)):
         return ""
@@ -271,8 +284,99 @@ def _oc_from_config(d, wide=None):
     return None, None
 
 
+_WIN_ENV_KEYS = (("HKCU", "Environment", "Windows 사용자 환경변수 LAW_OC"),
+                 ("HKLM", r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "Windows 시스템 환경변수 LAW_OC"))
+
+
+def _win_env_raw(reg=None):
+    """Windows 환경변수 저장소(레지스트리)의 LAW_OC 원래 값 목록 [(곳, 값 또는 None)]. Windows가 아니면 빈 목록.
+    데스크톱 앱 Chat 탭의 stdio MCP 서버는 앱의 환경변수를 일부만 물려받고(MCP 문서 Debugging 'Environment variables', SDK의 Windows 기본 12개), 앱을 켠 뒤 넣은 환경변수는
+    앱을 다시 켜기 전까지 전달되지 않는다. 그래서 명령줄에서는 찾던 키를 데스크톱 앱 MCP에서 못 찾았다(2026-12-14 사용자 문의).
+    프로세스 환경에 없을 때 Windows가 환경변수를 보관하는 곳을 직접 읽는다. reg는 단위검사용."""
+    if reg is None:
+        if os.name != "nt":
+            return []
+        try:
+            import winreg as reg
+        except ImportError:
+            return []
+    out = []
+    for root, sub, label in _WIN_ENV_KEYS:
+        v = None
+        try:
+            with reg.OpenKey(getattr(reg, "HKEY_CURRENT_USER" if root == "HKCU" else "HKEY_LOCAL_MACHINE"), sub) as k:
+                v, typ = reg.QueryValueEx(k, "LAW_OC")
+            if typ == getattr(reg, "REG_EXPAND_SZ", -1) and isinstance(v, str):
+                v = reg.ExpandEnvironmentStrings(v)
+        except OSError:
+            v = None
+        out.append((label, v))
+    return out
+
+
+def _oc_state(v):
+    """키 후보 값의 상태(값은 돌려주지 않는다): 있음·없음·빈 값·바뀌지 않은 자리표시·안내문 예시 값."""
+    if v is None:
+        return "없음"
+    if not isinstance(v, str):
+        return "글자가 아닌 값"
+    s = v.strip()
+    if not s:
+        return "빈 값"
+    if s.startswith("$") or "${" in s or re.search(r"%[^%\s]+%", s):
+        return "바뀌지 않은 자리표시"
+    if s.lower() in _OC_EXAMPLES:
+        return "안내문 예시 값"
+    return "있음"
+
+
+def _home_short(p):
+    """경로 앞의 홈 폴더를 ~로(오류문에 Windows 사용자 이름이 나가지 않게, 0.3.5 리뷰 F7)."""
+    s, h = str(p), str(pathlib.Path.home())
+    la = os.environ.get("LOCALAPPDATA") or ""
+    s = s.replace(str(pathlib.Path(la, "Packages")), "%LOCALAPPDATA%\\Packages") if la else s
+    return "~" + s[len(h):] if h and s.lower().startswith(h.lower()) else s
+
+
+def _oc_report():
+    """키를 찾는 곳마다 상태 한 줄씩(값은 빼고). '키 없음' 오류문과 --check-key가 쓴다."""
+    lines = [f"환경변수 LAW_OC: {_oc_state(os.environ.get('LAW_OC'))}"]
+    lines += [f"{label}: {_oc_state(v)}" for label, v in _win_env_raw()]
+    for p in (pathlib.Path.home() / ".claude.json", *_desktop_configs()):
+        if p is None:
+            continue
+        try:
+            with open(p, encoding="utf-8-sig") as f:
+                d = json.load(f)
+        except FileNotFoundError:
+            lines.append(f"{_home_short(p)}: 파일 없음")
+            continue
+        except Exception as e:
+            lines.append(f"{_home_short(p)}: 읽지 못함({type(e).__name__})")
+            continue
+        found = []
+        projects = d.get("projects") if isinstance(d, dict) else None
+        scopes = [d.get("mcpServers") if isinstance(d, dict) else None] + ([v.get("mcpServers") for v in projects.values() if isinstance(v, dict)] if isinstance(projects, dict) else [])
+        for servers in scopes:
+            if not isinstance(servers, dict):
+                continue
+            for name in sorted(n for n in servers if isinstance(n, str)):
+                s = servers.get(name)
+                if not _is_korean_law(name, s):
+                    continue
+                env = s.get("env") if isinstance(s, dict) else None
+                st = _oc_state(env.get("LAW_OC")) if isinstance(env, dict) else "없음"
+                txt = f"{name} 항목 env.LAW_OC {st}"
+                if st != "있음" and _oc_in_entry(s)[0]:
+                    txt += "(헤더·주소에는 키 있음)"
+                found.append(txt)
+        lines.append(f"{_home_short(p)}: " + (", ".join(dict.fromkeys(found)) if found else "Korean Law MCP·lawkit 항목 없음"))
+    return lines
+
+
 def _oc_source():
-    """(인증키, 찾은 곳). 환경변수 LAW_OC → 설정 파일(~/.claude.json, 데스크톱 앱 설정).
+    """(인증키, 찾은 곳). 환경변수 LAW_OC → (Windows) 사용자·시스템 환경변수 저장소 → 설정 파일(~/.claude.json, 데스크톱 앱 설정. Store판 위치 포함).
+    0.3.5: 저장소를 설정 파일보다 먼저 본다. 명령줄과 MCP가 같은 키를 쓰게 하려는 것이다. 그래서 0.3.4가 설정 파일 키를 쓰던 PC에 다른 키가 사용자 환경변수에 있으면 그 키로 바뀐다.
     설정 파일은 두 번 훑는다: 먼저 두 파일 모두에서 0.3.2까지 보던 곳(_oc_from_config wide=False)을, 없을 때만 넓힌 곳(wide=True)을 본다.
     그래서 0.3.2가 찾던 키가 있으면 0.3.3도 같은 키를 쓴다.
     설치 때 키를 옮겨 적지 않게 하려는 것이다(옮기면 대화 기록·셸 기록에 키가 남는다). 찾으면 프로세스 안에서 기억한다.
@@ -280,12 +384,16 @@ def _oc_source():
     oc = _oc_value(os.environ.get("LAW_OC"), strict=False)
     if oc:
         return oc, "환경변수 LAW_OC"
+    for label, v in _win_env_raw():  # 0.3.5: 앱이 넘기지 않은 Windows 사용자·시스템 환경변수
+        oc = _oc_value(v, strict=False)
+        if oc:
+            return oc, label
     if "oc" in _OC_MEMO:
         return _OC_MEMO["oc"], _OC_MEMO["src"]
     if time.time() - _OC_MEMO.get("miss", -1e9) < 60:  # 없다는 결과도 1분 기억(가릴 때마다 설정 파일을 다시 읽지 않게)
         return None, None
     cfgs = []
-    for p in (pathlib.Path.home() / ".claude.json", _desktop_config()):
+    for p in (pathlib.Path.home() / ".claude.json", *_desktop_configs()):
         if p is None:
             continue
         try:
@@ -300,7 +408,7 @@ def _oc_source():
             except Exception:
                 continue
             if oc:
-                _OC_MEMO.update(oc=oc, src=f"{p}의 {name}")
+                _OC_MEMO.update(oc=oc, src=f"{_home_short(p)}의 {name}")
                 return oc, _OC_MEMO["src"]
     _OC_MEMO["miss"] = time.time()
     return None, None
@@ -310,7 +418,7 @@ def _oc():
     oc, _ = _oc_source()
     if oc:
         return oc
-    raise ConfigError("법제처 인증키(LAW_OC)를 찾지 못했습니다. Korean Law MCP를 플러그인·claude.ai 커넥터로 쓰거나 키 없이 썼다면 키가 이 컴퓨터 설정에 없으니, lawkit README의 MISSING 안내대로 lawkit 등록에 키를 한 번 넣으세요. 키는 채팅창에 붙여 넣지 말고 사용자가 별도 터미널에서 넣습니다. 키가 없으면 https://open.law.go.kr 에서 발급받으세요. 확인: python lawkit.py --check-key")
+    raise ConfigError("법제처 인증키(LAW_OC)를 찾지 못했습니다. Korean Law MCP를 플러그인·claude.ai 커넥터로 쓰거나 키 없이 썼다면 키가 이 컴퓨터 설정에 없으니, lawkit README의 MISSING 안내대로 lawkit 등록에 키를 한 번 넣으세요. Windows는 키를 Windows 사용자 환경변수 LAW_OC에 넣고 앱을 완전히 껐다 켜면 됩니다(설정 파일에 키가 남지 않음, README 「Windows 권장 설정」). 키는 채팅창에 붙여 넣지 말고 사용자가 별도 터미널에서 넣습니다. 키가 없으면 https://open.law.go.kr 에서 발급받으세요. 확인: python lawkit.py --check-key" + " [찾아본 곳] " + "; ".join(_oc_report()))
 
 
 # ---------- HTTP + cache ----------
@@ -426,6 +534,55 @@ def _unit_read_scrub():
     finally:
         g["_db"] = old
     return d == {"u": "y?OC=***&z"} and not _fresh(time.time() + 86400, 3650 * 86400) and _fresh(time.time() - 10, 3600)
+
+
+def _unit_win_env():
+    class K:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    def fake(vals):
+        r = type("R", (), {})()
+        r.HKEY_CURRENT_USER, r.HKEY_LOCAL_MACHINE, r.REG_SZ, r.REG_EXPAND_SZ = "U", "M", 1, 2
+        def OpenKey(root, sub):
+            if root not in vals:
+                raise OSError("없음")
+            k = K(); k.root = root; return k
+        def QueryValueEx(k, name):
+            v = vals[k.root]
+            if isinstance(v, Exception):
+                raise v
+            return v
+        r.OpenKey, r.QueryValueEx, r.ExpandEnvironmentStrings = OpenKey, QueryValueEx, (lambda s: s.replace("%K%", "FAKEKEY_EXP"))
+        return r
+    a = _win_env_raw(fake({"U": ("FAKEKEY_U", 1), "M": ("FAKEKEY_M", 1)}))
+    b = _win_env_raw(fake({"U": PermissionError("거부"), "M": ("%K%", 2)}))
+    c = _win_env_raw(fake({}))
+    ok = ([v for _, v in a] == ["FAKEKEY_U", "FAKEKEY_M"] and a[0][0].startswith("Windows 사용자")
+          and [v for _, v in b] == [None, "FAKEKEY_EXP"] and [v for _, v in c] == [None, None]
+          and (os.name == "nt" or _win_env_raw() == []))
+    st = [_oc_state(x) for x in (None, "  ", "${LAW_OC}", "$LAW_OC", "%LAW_OC%", "your_key", "FAKEKEY_S", 7, "FAKE_%X%")]
+    rep = "; ".join(_oc_report())
+    hs = _home_short(pathlib.Path.home() / ".claude.json")
+    import tempfile
+    tmp, old = tempfile.mkdtemp(prefix="lawkit-la-"), os.environ.get("LOCALAPPDATA")
+    try:
+        cfg = pathlib.Path(tmp, "Packages", "Claude_x1", "LocalCache", "Roaming", "Claude")
+        cfg.mkdir(parents=True)
+        (cfg / "claude_desktop_config.json").write_text("{}", encoding="utf-8")
+        os.environ["LOCALAPPDATA"] = tmp
+        found = _desktop_configs()
+        st_ok = ((found[:1] == [cfg / "claude_desktop_config.json"]) if os.name == "nt" else (found == ([_desktop_config()] if _desktop_config() else [])))
+        pk_ok = _home_short(cfg / "claude_desktop_config.json").startswith("%LOCALAPPDATA%")
+    finally:
+        if old is None:
+            os.environ.pop("LOCALAPPDATA", None)
+        else:
+            os.environ["LOCALAPPDATA"] = old
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+    ok = ok and st_ok and pk_ok and _oc_state("%ProgramFiles(x86)%") == "바뀌지 않은 자리표시"
+    return (ok and st == ["없음", "빈 값", "바뀌지 않은 자리표시", "바뀌지 않은 자리표시", "바뀌지 않은 자리표시", "안내문 예시 값", "있음", "글자가 아닌 값", "바뀌지 않은 자리표시"]
+            and "FAKEKEY" not in rep and hs.startswith("~") and _oc_value("FAKE_%X%", strict=False) == "" and _oc_value("ab%cd", strict=False) == "ab%cd")
 
 
 def _unit_known_oc():
@@ -3196,6 +3353,7 @@ def _unit_checks(return_failed=False):
             and _oc_from_config({"mcpServers": {"korean-law": {"env": {"LAW_OC": "${LAW_OC}"}}}, "projects": {"/p": {"mcpServers": {"korean-law": {"env": {"LAW_OC": "k2"}}}}}}) == ("k2", "korean-law")
             and _oc_from_config({"mcpServers": {"korean-law": "x", "lawkit": {"env": []}}, "projects": []}) == (None, None) and _oc_from_config([]) == (None, None)),
         ("키 글자 가림: 숫자만인 키 제외, 단어 속 키는 그대로, 인코딩 뒤 키는 가림, JSON을 깨면 취소", _unit_known_oc),
+        ("Windows 환경변수 저장소에서 키 읽기(사용자 먼저, %VAR% 확장, 없거나 막히면 다음 곳), 상태 표시는 값 없이, Store판 설정 위치, 경로의 홈·Packages 가림", _unit_win_env),
         ("0.3.0이 덜 가린 OC=***%40… 마저 가림, 값 속 JSON 이스케이프(\\u0046·\\/)도 가림, 지수 숫자 JSON 유지, 가린 값은 그대로", lambda: _scrub_oc('?OC=***%40cd&x {"OC":1e5} ?OC=***&y OC%3D***%26 ?OC=\\u0046ab12&z {"u":"?OC=ab\\/cd\\u0026q"}') == '?OC=***&x {"OC":"***"} ?OC=***&y OC%3D***%26 ?OC=***&z {"u":"?OC=***\\u0026q"}'),
         ("meta 시각이 미래·NULL·글자여도 캐시 검사가 멈추지 않음", _unit_meta_scrub),
         ("캐시 행이 JSON이 아니면 다시 받아 가린 값으로 바꿈", _unit_read_bad_json),
@@ -3354,7 +3512,9 @@ def main(argv=None):
         return serve_mcp()
     if a.check_key:
         _, where = _oc_source()
-        print(f"FOUND 인증키 있음: {where}" if where else "MISSING 인증키 없음: LAW_OC 환경변수, ~/.claude.json·데스크톱 앱 설정의 Korean Law MCP·lawkit 항목(env의 LAW_OC, apikey 등 헤더, 주소의 ?oc=) 모두 없음. Korean Law MCP를 플러그인·claude.ai 커넥터로 쓰거나 키 없이 썼다면 lawkit README의 MISSING 안내대로 lawkit 등록에 키를 한 번 넣으세요(채팅창에 붙여 넣지 말 것)")
+        print(f"FOUND 인증키 있음: {where}" if where else "MISSING 인증키 없음: LAW_OC 환경변수, Windows 사용자·시스템 환경변수, ~/.claude.json·데스크톱 앱 설정의 Korean Law MCP·lawkit 항목(env의 LAW_OC, apikey 등 헤더, 주소의 ?oc=) 모두 없음. Korean Law MCP를 플러그인·claude.ai 커넥터로 쓰거나 키 없이 썼다면 lawkit README의 MISSING 안내대로 lawkit 등록에 키를 한 번 넣으세요(채팅창에 붙여 넣지 말 것). Windows는 키를 Windows 사용자 환경변수 LAW_OC에 넣고 앱을 완전히 껐다 켜면 됩니다(설정 파일에 키가 남지 않음, README 「Windows 권장 설정」).")
+        if not where:
+            print("찾아본 곳(값은 표시 안 함):\n  " + "\n  ".join(_oc_report()))
         return 0 if where else 1
     if a.selftest or a.selftest_full:
         return selftest(full=a.selftest_full)
